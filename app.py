@@ -273,7 +273,7 @@ if user_input is not None:
                     # Route unique-customer counts at the app boundary, before
                     # semantic retrieval or the LLM classifier can abstain.
                     unique_customer_intent = bool(re.search(
-                        r"\b(unique|distinct)\s+customers?\b|\b(customers?\s+(?:who|that)\s+(?:have\s+)?placed\s+orders?)\b",
+                        r"\b(unique|distinct)\s+customers?\b|\b(customers?\s+(?:(?:who|that)\s+)?(?:have\s+)?placed\s+orders?)\b|\bhow\s+many\s+customers?\b",
                         q_lower,
                     ))
                     unique_customer_metric_available = (
