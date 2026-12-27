@@ -612,11 +612,11 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
         }
 
     # Deterministic business metrics must not depend on a small LLM classifier.
-    if re.search(r"\\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders cancelled|percentage of orders canceled)\\b", q):
+    if re.search(r"\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders cancelled|percentage of orders canceled)\b", q):
         if metric_definition(metric_catalog, "order_cancellation_rate"):
             return {"status": "clear", "selected_metric": "order_cancellation_rate",
                     "reason": "Explicit cancellation-rate intent."}
-    if re.search(r"\\b(recorded payments|total payments|payment transactions|payments received)\\b", q):
+    if re.search(r"\b(recorded payments|total payments|payment transactions|payments received)\b", q):
         if metric_definition(metric_catalog, "recorded_payments"):
             return {"status": "clear", "selected_metric": "recorded_payments",
                     "reason": "Explicit recorded-payment total intent."}
