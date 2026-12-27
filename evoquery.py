@@ -546,6 +546,16 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             "options": [{"metric_name": x["metric_name"], "label": x["description"]} for x in definitions],
         }
 
+    # Resolve common, unambiguous order-count questions directly. These are
+    # exact business-intent matches and should not depend on an LLM classifier.
+    if re.search(r"\\b(how many orders|number of orders|total orders|orders placed)\\b", q):
+        if metric_definition(metric_catalog, "order_count"):
+            return {
+                "status": "clear",
+                "selected_metric": "order_count",
+                "reason": "Unambiguous order-count intent.",
+            }
+
     prompt = f"""Evaluate the user's business question using only these candidate metrics.\nQuestion: {question}\nCandidates: {json.dumps(context)}\nReturn JSON with keys status, selected_metric, reason, clarification_question, options. status must be clear, clarification_required, or insufficient_information. For clear, selected_metric must exactly match one candidate. For clarification_required, provide at least two candidate options with metric_name and label. Do not invent metrics."""
     try:
         decision = qwen_json(prompt, tokenizer, llm_model, 300,
