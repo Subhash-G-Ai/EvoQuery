@@ -4,6 +4,7 @@
 streamlit==1.41.1
 pandas==2.2.3
 numpy==1.26.4
+pyarrow==19.0.1
 torch==2.7.1+cpu
 duckdb==1.2.2
 faiss-cpu==1.9.0.post1
