@@ -1,4 +1,5 @@
 import os
+import re
 import faulthandler
 import traceback
 
@@ -257,10 +258,37 @@ if user_input is not None:
 
                 else:
                     progress.update(label="Matching your question to a metric...", state="running")
-                    decision = understand_query(
-                        user_input, metric_catalog, index, metric_mapping,
-                        embedding_model, tokenizer, llm_model,
+                    # Defense-in-depth: resolve seller order-ranking questions
+                    # before semantic retrieval. This keeps the app-level route
+                    # deterministic even if metric retrieval/reranking changes.
+                    q_lower = user_input.lower()
+                    seller_order_intent = (
+                        re.search(r"\b(sellers?|vendors?)\b", q_lower)
+                        and re.search(r"\borders?\b", q_lower)
+                        and not re.search(r"\b(sales|revenue|turnover|earnings)\b", q_lower)
                     )
+                    seller_metric_available = (
+                        "seller_order_count" in set(metric_catalog["metric_name"].astype(str))
+                    )
+                    if seller_order_intent and seller_metric_available:
+                        print("[EvoQuery routing] seller_order_count selected by deterministic app rule", flush=True)
+                        decision = {
+                            "status": "clear",
+                            "selected_metric": "seller_order_count",
+                            "reason": "Seller order-ranking intent; count distinct orders per seller.",
+                        }
+                    else:
+                        decision = understand_query(
+                            user_input, metric_catalog, index, metric_mapping,
+                            embedding_model, tokenizer, llm_model,
+                        )
+                        print(
+                            "[EvoQuery routing] metric decision: "
+                            + str(decision.get("status"))
+                            + " / "
+                            + str(decision.get("selected_metric", decision.get("reason", ""))),
+                            flush=True,
+                        )
                     if decision["status"] == "clear":
                         progress.update(label="Generating, validating, and running SQL...", state="running")
                         result = execute_question(
