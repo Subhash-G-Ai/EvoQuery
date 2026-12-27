@@ -315,5 +315,25 @@
       "monetary sales per product"
     ],
     "filters": []
+  },
+  {
+    "metric_name": "seller_order_count",
+    "description": "Number of distinct orders containing at least one item sold by each seller. A seller is counted once per order even when the seller has multiple items in that order.",
+    "sql_expression": "COUNT(DISTINCT o.order_id)",
+    "required_tables": [
+      "sellers",
+      "order_items",
+      "orders"
+    ],
+    "synonyms": [
+      "orders per seller",
+      "seller order count",
+      "sellers with most orders",
+      "sellers with more orders",
+      "top sellers by order count",
+      "number of orders handled by each seller",
+      "which sellers have the most orders"
+    ],
+    "filters": "Group by seller_id; rank descending by distinct order count"
   }
 ]

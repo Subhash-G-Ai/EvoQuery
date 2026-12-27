@@ -355,6 +355,11 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
         q,
     ))
 
+    # Seller-order ranking is a dedicated grouped metric, not overall order_count.
+    if metric_name == "seller_order_count":
+        group_by.append("sellers.seller_id")
+        additional.extend(["sellers", "order_items", "orders"])
+
     # Time and category are independent dimensions: a request can group by both.
     if re.search(r"\b(category|categories)\b", q):
         group_by.append("category_translation.product_category_name_english")
@@ -551,6 +556,18 @@ def explicit_sales_metric(question: str):
 
 def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_mapping,
                      embedding_model, tokenizer, llm_model):
+    q = question.lower()
+    seller_order_intent = (
+        re.search(r"\b(sellers?|vendors?)\b", q)
+        and re.search(r"\borders?\b", q)
+        and not re.search(r"\b(sales|revenue|turnover|earnings)\b", q)
+    )
+    if seller_order_intent and metric_definition(metric_catalog, "seller_order_count"):
+        return {
+            "status": "clear",
+            "selected_metric": "seller_order_count",
+            "reason": "Seller order-ranking intent; count distinct orders per seller.",
+        }
     candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
     ranked = rerank_metrics(question, candidates)
     context = []
@@ -696,11 +713,33 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
     return sql, params
 
 
+def _build_deterministic_seller_order_sql(question: str, plan: dict):
+    """Rank sellers by distinct orders; one order can contain multiple items from a seller."""
+    if plan.get("metric") != "seller_order_count":
+        return None
+    limit = plan.get("limit") or 10
+    sql = """
+        SELECT
+            s.seller_id,
+            s.seller_city,
+            s.seller_state,
+            COUNT(DISTINCT oi.order_id) AS order_count
+        FROM sellers s
+        JOIN order_items oi ON s.seller_id = oi.seller_id
+        GROUP BY s.seller_id, s.seller_city, s.seller_state
+        ORDER BY order_count DESC
+        LIMIT ?
+    """
+    return sql, [int(limit)]
+
+
 def execute_question(question: str, metric_name: str, conn, metric_catalog, schema_catalog,
                      relationship_catalog, tokenizer, llm_model):
     plan = build_sql_plan(question, metric_name, metric_catalog, schema_catalog, relationship_catalog)
     schema_context = retrieve_schema_for_plan(plan, schema_catalog)
-    deterministic = _build_deterministic_time_series_sql(question, plan, conn)
+    deterministic = _build_deterministic_seller_order_sql(question, plan)
+    if deterministic is None:
+        deterministic = _build_deterministic_time_series_sql(question, plan, conn)
     if deterministic:
         sql, sql_params = deterministic
     else:
