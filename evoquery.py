@@ -349,10 +349,21 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
     group_by, additional = [], []
 
     grouping_requested = bool(re.search(r"\b(by|per|each|grouped by)\b", q))
+    time_requested = bool(re.search(r"\b(monthly|month|yearly|year|quarterly|quarter|weekly|week|daily|day|trend|over time)\b", q))
+    category_requested = bool(re.search(
+        r"\b(category|categories|electronics?|computers?|furniture|health|beauty|sports?|toys?|books?|fashion|clothing|telephony|watches?)\b",
+        q,
+    ))
+
+    # Time and category are independent dimensions: a request can group by both.
     if re.search(r"\b(category|categories)\b", q):
         group_by.append("category_translation.product_category_name_english")
         additional.extend(["products", "category_translation"])
-    elif re.search(r"\b(monthly|month|yearly|year|quarterly|quarter|weekly|week|daily|day)\b", q):
+    elif category_requested:
+        # Include category tables so the SQL generator can apply a named category filter.
+        additional.extend(["products", "category_translation"])
+
+    if time_requested:
         if re.search(r"\b(monthly|month)\b", q): unit = "month"
         elif re.search(r"\b(yearly|year)\b", q): unit = "year"
         elif re.search(r"\b(quarterly|quarter)\b", q): unit = "quarter"
@@ -360,7 +371,7 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
         else: unit = "day"
         group_by.append(f"DATE_TRUNC('{unit}', orders.order_purchase_timestamp)")
         additional.append("orders")
-    elif grouping_requested:
+    elif grouping_requested and not category_requested:
         for entity, (table, column) in GROUPING_MAP.items():
             if re.search(rf"\b{entity}s?\b", q):
                 group_by.append(f"{table}.{column}")
@@ -385,7 +396,7 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
     limit = int(limit_match.group(1)) if limit_match else None
     order_by = {"expression": expression, "direction": direction} if direction else None
     filter_intent = None
-    if re.search(r"\b(where|during|between|after|before|delivered|canceled|cancelled|in \d{4})\b", q):
+    if category_requested or re.search(r"\b(where|during|between|after|before|delivered|canceled|cancelled|in \d{4})\b", q):
         filter_intent = "Interpret requested filters using actual schema columns. Preserve conditions already included in the metric expression."
 
     return {
@@ -628,8 +639,28 @@ def is_comparison_question(question: str) -> bool:
     return has_compare_intent and has_two_periods
 
 
-def extract_comparison_request(question: str, tokenizer, llm_model):
-    prompt = f"""Extract a two-period database comparison request.\nUser question: {question}\nAllowed metrics: gross_item_sales, order_value, recorded_payments, delivered_item_sales, product_sales.\nReturn one JSON object with keys metric, period1_start, period1_end, period2_start, period2_end. Use ISO dates YYYY-MM-DD. Use null for any missing or ambiguous field. Infer full month/year date boundaries only when the user clearly names the month/year. For '2017' use 2017-01-01 through 2017-12-31. For 'January 2017' use 2017-01-01 through 2017-01-31. Do not invent periods."""
+def _match_category_filter(question: str, conn):
+    """Return an exact known English Olist category mentioned in the question."""
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT product_category_name_english FROM category_translation"
+        ).fetchall()
+    except Exception:
+        return None
+    question_text = re.sub(r"[_-]+", " ", question.lower())
+    categories = []
+    for row in rows:
+        value = str(row[0] or "").strip()
+        if not value:
+            continue
+        normalized = re.sub(r"[_-]+", " ", value.lower()).strip()
+        if re.search(rf"(?<![a-z0-9]){re.escape(normalized)}(?![a-z0-9])", question_text):
+            categories.append((len(normalized), value))
+    return max(categories, default=(0, None))[1]
+
+
+def extract_comparison_request(question: str, tokenizer, llm_model, conn=None):
+    prompt = f"""Extract a two-period database comparison request.\\nUser question: {question}\\nAllowed metrics: gross_item_sales, order_value, recorded_payments, delivered_item_sales, product_sales.\\nReturn one JSON object with keys metric, period1_start, period1_end, period2_start, period2_end. Use ISO dates YYYY-MM-DD. Use null for any missing or ambiguous field. Infer full month/year date boundaries only when the user clearly names the month/year. For '2017' use 2017-01-01 through 2017-12-31. For 'January 2017' use 2017-01-01 through 2017-01-31. Do not invent periods."""
     try:
         details = qwen_json(prompt, tokenizer, llm_model, 180,
                             "Extract dates and a metric. Return only valid JSON.")
@@ -650,6 +681,10 @@ def extract_comparison_request(question: str, tokenizer, llm_model):
     metric = explicit_sales_metric(question)
     sales_words = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", question.lower()))
     if metric is None and sales_words:
+        if conn is not None:
+            category_filter = _match_category_filter(question, conn)
+            if category_filter:
+                details["category_filter"] = category_filter
         catalog = load_metric_catalog()
         return {"status": "clarification_required", "details": details,
                 "options": [{"metric_name": n, "label": metric_definition(catalog, n)["description"]} for n in SALES_METRICS]}
@@ -658,16 +693,43 @@ def extract_comparison_request(question: str, tokenizer, llm_model):
     if metric not in COMPARISON_EXPRESSIONS:
         return {"status": "error", "message": "This comparison currently supports sales, order value, delivered sales, product sales, or recorded payments. Please specify one of these metrics."}
     details["metric"] = metric
+    if conn is not None:
+        category_filter = _match_category_filter(question, conn)
+        if category_filter:
+            details["category_filter"] = category_filter
     return {"status": "ready", "details": details}
-
 
 def run_comparison(details: dict, conn):
     metric = details["metric"]
     expression, source_table = COMPARISON_EXPRESSIONS[metric]
+    category_filter = details.get("category_filter")
     if source_table == "order_payments":
         join = "JOIN order_payments op ON o.order_id = op.order_id"
+        category_condition = ""
+        if category_filter:
+            # Payments are order-level: use EXISTS so multi-item orders do not multiply payment values.
+            category_condition = """
+              AND EXISTS (
+                SELECT 1
+                FROM order_items oi_filter
+                JOIN products p_filter ON oi_filter.product_id = p_filter.product_id
+                JOIN category_translation ct_filter
+                  ON p_filter.product_category_name = ct_filter.product_category_name
+                WHERE oi_filter.order_id = o.order_id
+                  AND LOWER(TRIM(ct_filter.product_category_name_english)) = LOWER(?)
+              )
+            """
     else:
         join = "JOIN order_items oi ON o.order_id = oi.order_id"
+        category_condition = ""
+        if category_filter:
+            join += """
+                JOIN products p ON oi.product_id = p.product_id
+                JOIN category_translation ct
+                  ON p.product_category_name = ct.product_category_name
+            """
+            category_condition = "AND LOWER(TRIM(ct.product_category_name_english)) = LOWER(?)"
+
     starts_ends = []
     for prefix in ["period1", "period2"]:
         start = date.fromisoformat(details[f"{prefix}_start"])
@@ -679,10 +741,13 @@ def run_comparison(details: dict, conn):
           SUM(CASE WHEN o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ? THEN {expression} ELSE 0 END) AS period2_value
         FROM orders o
         {join}
-        WHERE (o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?)
-           OR (o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?)
+        WHERE ((o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?)
+           OR (o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?))
+           {category_condition}
     """
     params = starts_ends + starts_ends
+    if category_filter:
+        params.append(category_filter)
     row = conn.execute(query, params).fetchone()
     first, second = float(row[0] or 0), float(row[1] or 0)
     change = second - first
@@ -694,5 +759,5 @@ def run_comparison(details: dict, conn):
     return {
         "status": "success", "metric": metric, "labels": labels,
         "values": [first, second], "absolute_change": change,
-        "percentage_change": pct,
+        "percentage_change": pct, "category_filter": category_filter,
     }

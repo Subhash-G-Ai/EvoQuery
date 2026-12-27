@@ -48,6 +48,8 @@ def show_answer(payload):
     if kind == "comparison":
         data = payload["data"]
         st.markdown(f"**Metric:** `{data['metric']}`")
+        if data.get("category_filter"):
+            st.caption(f"Category filter: {data['category_filter']}")
         c1, c2, c3 = st.columns(3)
         c1.metric("Period 1", f"R$ {data['values'][0]:,.2f}")
         c2.metric("Period 2", f"R$ {data['values'][1]:,.2f}")
@@ -76,14 +78,36 @@ def show_answer(payload):
         st.dataframe(frame, use_container_width=True)
         numeric = [c for c in frame.columns if pd.api.types.is_numeric_dtype(frame[c])]
         if numeric and len(frame) > 1:
-            first_col = frame.columns[0]
-            if first_col not in numeric:
-                chart_frame = frame.set_index(first_col)[numeric]
-                q = payload.get("question", "").lower()
-                if any(word in q for word in ["monthly", "yearly", "quarterly", "trend", "over time"]):
-                    st.line_chart(chart_frame)
+            q = payload.get("question", "").lower()
+            time_columns = [
+                c for c in frame.columns
+                if c not in numeric and (
+                    pd.api.types.is_datetime64_any_dtype(frame[c])
+                    or any(token in str(c).lower() for token in ["date", "month", "year", "period", "time"])
+                )
+            ]
+            if time_columns:
+                time_col = time_columns[0]
+                other_dimensions = [
+                    c for c in frame.columns
+                    if c not in numeric and c != time_col
+                ]
+                if other_dimensions and len(numeric) == 1:
+                    chart_data = frame.pivot_table(
+                        index=time_col, columns=other_dimensions[0],
+                        values=numeric[0], aggfunc="sum"
+                    )
+                    st.line_chart(chart_data)
                 else:
-                    st.bar_chart(chart_frame)
+                    st.line_chart(frame.set_index(time_col)[numeric])
+            else:
+                first_col = next((c for c in frame.columns if c not in numeric), None)
+                if first_col:
+                    chart_frame = frame.set_index(first_col)[numeric]
+                    if any(word in q for word in ["monthly", "yearly", "quarterly", "weekly", "daily", "trend", "over time", "growth"]):
+                        st.line_chart(chart_frame)
+                    else:
+                        st.bar_chart(chart_frame)
         with st.expander("Generated SQL"):
             st.code(data["sql"], language="sql")
         for warning in data.get("warnings", []):
@@ -214,7 +238,7 @@ if user_input is not None:
 
                 elif is_comparison_question(user_input):
                     progress.update(label="Interpreting the date ranges...", state="running")
-                    comparison = extract_comparison_request(user_input, tokenizer, llm_model)
+                    comparison = extract_comparison_request(user_input, tokenizer, llm_model, conn)
                     if comparison["status"] == "ready":
                         progress.update(label="Calculating the comparison...", state="running")
                         result = run_comparison(comparison["details"], conn)
