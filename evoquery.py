@@ -681,6 +681,10 @@ def extract_comparison_request(question: str, tokenizer, llm_model, conn=None):
     metric = explicit_sales_metric(question)
     sales_words = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", question.lower()))
     if metric is None and sales_words:
+        if conn is not None:
+            category_filter = _match_category_filter(question, conn)
+            if category_filter:
+                details["category_filter"] = category_filter
         catalog = load_metric_catalog()
         return {"status": "clarification_required", "details": details,
                 "options": [{"metric_name": n, "label": metric_definition(catalog, n)["description"]} for n in SALES_METRICS]}
