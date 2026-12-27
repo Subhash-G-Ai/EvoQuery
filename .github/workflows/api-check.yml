@@ -1,0 +1,29 @@
+name: EvoQuery API static checks
+
+on:
+  push:
+    branches: [chatgpt-api-integration]
+  pull_request:
+    branches: [main]
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile Python sources
+        run: python -m py_compile api.py evoquery.py app.py
+      - name: Check API dependency manifest
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          requirements = Path("requirements-api.txt").read_text(encoding="utf-8")
+          assert "-r requirements.txt" in requirements
+          assert "fastapi" in requirements.lower()
+          assert "uvicorn" in requirements.lower()
+          assert "mcp" in requirements.lower()
+          print("API dependency manifest looks complete.")
+          PY
