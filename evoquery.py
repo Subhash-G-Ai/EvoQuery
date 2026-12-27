@@ -5,6 +5,7 @@ import ast
 import json
 import os
 import re
+import threading
 import zipfile
 from datetime import date, timedelta
 from pathlib import Path
@@ -26,6 +27,10 @@ METRIC_CATALOG_PATH = BASE_DIR / "metric_catalog.json"
 EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 LLM_GGUF_REPO = "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF"
 LLM_GGUF_FILE = "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"
+
+# Streamlit cache_resource shares one Llama instance across user sessions.
+# llama.cpp generation must be serialized to avoid concurrent native decode calls.
+_LLM_GENERATION_LOCK = threading.RLock()
 
 CSV_TABLES = {
     "sellers": "olist_sellers_dataset.csv",
@@ -471,11 +476,12 @@ def validate_sql(query: str, schema_catalog: pd.DataFrame, default_limit: int = 
 def generate_sql_with_llm(question: str, sql_plan: dict, schema_context: str, tokenizer, llm_model, max_new_tokens: int = 500):
     system = """You are EvoQuery, a DuckDB SQL generation engine. Generate exactly one read-only SELECT or WITH query. Use ONLY the supplied schema and joins. The SQL plan is authoritative for the metric expression and filters. Define every alias before use. Preserve CASE conditions. Do not invent tables or columns. Include requested GROUP BY columns. Return SQL only, with no Markdown or explanation."""
     user = f"USER QUESTION:\n{question}\n\nAUTHORITATIVE SQL PLAN:\n{json.dumps(sql_plan, default=str)}\n\nDATABASE SCHEMA:\n{schema_context}\n\nGenerate one syntactically valid DuckDB query."
-    response = llm_model.create_chat_completion(
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        max_tokens=max_new_tokens,
-        temperature=0.0,
-    )
+    with _LLM_GENERATION_LOCK:
+        response = llm_model.create_chat_completion(
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+        )
     sql = response["choices"][0]["message"]["content"].strip()
     sql = re.sub(r"^```(?:sql)?\s*", "", sql, flags=re.I)
     sql = re.sub(r"\s*```$", "", sql)
@@ -493,11 +499,12 @@ def _extract_json(text: str) -> dict:
 
 
 def qwen_json(prompt: str, tokenizer, llm_model, max_new_tokens: int = 300, system: str = "Return exactly one valid JSON object and no surrounding text.") -> dict:
-    response = llm_model.create_chat_completion(
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        max_tokens=max_new_tokens,
-        temperature=0.0,
-    )
+    with _LLM_GENERATION_LOCK:
+        response = llm_model.create_chat_completion(
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+        )
     text = response["choices"][0]["message"]["content"].strip()
     return _extract_json(text)
 
