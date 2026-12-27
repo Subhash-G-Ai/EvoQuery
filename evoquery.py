@@ -634,11 +634,18 @@ def execute_question(question: str, metric_name: str, conn, metric_catalog, sche
                      relationship_catalog, tokenizer, llm_model):
     plan = build_sql_plan(question, metric_name, metric_catalog, schema_catalog, relationship_catalog)
     schema_context = retrieve_schema_for_plan(plan, schema_catalog)
-    sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
+    deterministic = _build_deterministic_time_series_sql(question, plan, conn)
+    if deterministic:
+        sql, sql_params = deterministic
+    else:
+        sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
+        sql_params = []
+        # Small local models sometimes wrap SQL in Markdown or bold function names.
+        sql = re.sub(r"\\*\\*(SUM|AVG|COUNT|MIN|MAX)\\*\\*", r"\\1", sql, flags=re.IGNORECASE)
     validation = validate_sql(sql, schema_catalog)
     if not validation["valid"]:
         return {"status": "validation_failed", "sql": sql, "errors": validation["errors"], "metric": metric_name}
-    result = conn.execute(validation["validated_sql"]).fetchdf()
+    result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
     return {"status": "success", "sql": validation["validated_sql"], "metric": metric_name,
             "result": result, "plan": plan, "warnings": validation["warnings"]}
 
