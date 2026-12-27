@@ -15,6 +15,7 @@ from typing import Any
 
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
@@ -51,10 +52,14 @@ def _clean_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
     clean = frame.astype(object).where(pd.notna(frame), None)
     records: list[dict[str, Any]] = []
     for row in clean.to_dict(orient="records"):
-        records.append({
-            str(key): value.item() if hasattr(value, "item") else value
-            for key, value in row.items()
-        })
+        safe_row: dict[str, Any] = {}
+        for key, value in row.items():
+            if hasattr(value, "item"):
+                value = value.item()
+            if hasattr(value, "isoformat") and not isinstance(value, str):
+                value = value.isoformat()
+            safe_row[str(key)] = value
+        records.append(safe_row)
     return records
 
 
@@ -184,9 +189,7 @@ async def protect_mcp_endpoint(request: Request, call_next):
         expected = os.getenv("EVOQUERY_API_KEY", "")
         supplied = request.headers.get("X-EvoQuery-API-Key", "")
         if len(expected) < 24 or not hmac.compare_digest(supplied, expected):
-            return __import__("starlette.responses", fromlist=["JSONResponse"]).JSONResponse(
-                {"detail": "Unauthorized"}, status_code=401
-            )
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
     return await call_next(request)
 
 
