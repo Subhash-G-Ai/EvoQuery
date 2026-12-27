@@ -586,9 +586,9 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
     # Best-selling / most-purchased product questions mean purchase frequency,
     # not monetary product revenue. Resolve them before semantic retrieval.
     top_selling_products_intent = bool(
-        re.search(r"\\b(top|best|highest|most)\\b.*\\b(selling|purchased|popular)\\b.*\\bproducts?\\b", q)
-        or re.search(r"\\b(products?)\\b.*\\b(sold most|purchased most|best sellers)\\b", q)
-        or re.search(r"\\b(top|best)\\s+\\d+\\s+selling\\s+products?\\b", q)
+        re.search(r"\b(top|best|highest|most)\\b.*\\b(selling|purchased|popular)\\b.*\\bproducts?\\b", q)
+        or re.search(r"\b(products?)\\b.*\\b(sold most|purchased most|best sellers)\\b", q)
+        or re.search(r"\b(top|best)\s+\\d+\s+selling\s+products?\\b", q)
     )
     if top_selling_products_intent and metric_definition(metric_catalog, "top_selling_products"):
         return {
