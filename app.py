@@ -48,6 +48,8 @@ def show_answer(payload):
     if kind == "comparison":
         data = payload["data"]
         st.markdown(f"**Metric:** `{data['metric']}`")
+        if data.get("category_filter"):
+            st.caption(f"Category filter: {data['category_filter']}")
         c1, c2, c3 = st.columns(3)
         c1.metric("Period 1", f"R$ {data['values'][0]:,.2f}")
         c2.metric("Period 2", f"R$ {data['values'][1]:,.2f}")
