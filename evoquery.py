@@ -396,7 +396,7 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
     limit = int(limit_match.group(1)) if limit_match else None
     order_by = {"expression": expression, "direction": direction} if direction else None
     filter_intent = None
-    if re.search(r"\b(where|during|between|after|before|delivered|canceled|cancelled|in \d{4})\b", q):
+    if category_requested or re.search(r"\b(where|during|between|after|before|delivered|canceled|cancelled|in \d{4})\b", q):
         filter_intent = "Interpret requested filters using actual schema columns. Preserve conditions already included in the metric expression."
 
     return {
