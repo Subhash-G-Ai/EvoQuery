@@ -263,9 +263,9 @@ if user_input is not None:
                     # deterministic even if metric retrieval/reranking changes.
                     q_lower = user_input.lower()
                     seller_order_intent = (
-                        re.search(r"\\b(sellers?|vendors?)\\b", q_lower)
-                        and re.search(r"\\borders?\\b", q_lower)
-                        and not re.search(r"\\b(sales|revenue|turnover|earnings)\\b", q_lower)
+                        re.search(r"\b(sellers?|vendors?)\\b", q_lower)
+                        and re.search(r"\borders?\\b", q_lower)
+                        and not re.search(r"\b(sales|revenue|turnover|earnings)\\b", q_lower)
                     )
                     seller_metric_available = (
                         "seller_order_count" in set(metric_catalog["metric_name"].astype(str))
