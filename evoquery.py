@@ -548,7 +548,7 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
 
     # Resolve common, unambiguous order-count questions directly. These are
     # exact business-intent matches and should not depend on an LLM classifier.
-    if re.search(r"\\b(how many orders|number of orders|total orders|orders placed)\\b", q):
+    if re.search(r"\b(how many orders|number of orders|total orders|orders placed)\b", q):
         if metric_definition(metric_catalog, "order_count"):
             return {
                 "status": "clear",
