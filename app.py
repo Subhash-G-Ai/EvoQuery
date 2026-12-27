@@ -1,4 +1,7 @@
 import os
+import faulthandler
+
+faulthandler.enable()
 
 import streamlit as st
 import pandas as pd
@@ -28,10 +31,15 @@ st.caption("Ask questions about the Olist e-commerce database in natural languag
 
 @st.cache_resource(show_spinner=False)
 def initialize_app():
+    print("[EvoQuery startup] 1/4 loading metric catalog", flush=True)
     catalog = load_metric_catalog()
+    print("[EvoQuery startup] 2/4 loading Olist database", flush=True)
     conn, schema_catalog, relationship_catalog = load_database(DATA_DIR)
+    print("[EvoQuery startup] 3/4 loading embedding and Qwen models", flush=True)
     embedding_model, tokenizer, llm_model = load_models()
+    print("[EvoQuery startup] 4/4 building FAISS metric index", flush=True)
     index, metric_mapping = build_metric_index(catalog, embedding_model)
+    print("[EvoQuery startup] initialization complete", flush=True)
     return (catalog, conn, schema_catalog, relationship_catalog,
             embedding_model, tokenizer, llm_model, index, metric_mapping)
 
