@@ -1,5 +1,6 @@
 import os
 import faulthandler
+import traceback
 
 faulthandler.enable()
 
@@ -7,14 +8,12 @@ import streamlit as st
 import pandas as pd
 
 # Streamlit Secrets are not automatically exported as environment variables.
-# Bridge the optional deployment settings for the existing backend loader.
 try:
     for secret_name in ("EVOQUERY_DATASET_REPO", "HF_TOKEN"):
         secret_value = st.secrets.get(secret_name)
         if secret_value:
             os.environ[secret_name] = str(secret_value)
 except Exception:
-    # Local runs without a secrets.toml can still use ordinary environment vars.
     pass
 
 from evoquery import (
@@ -65,9 +64,8 @@ def show_answer(payload):
         data = payload["data"]
         if data.get("status") != "success":
             st.error("The query could not be completed.")
-            if data.get("errors"):
-                for error in data["errors"]:
-                    st.write(f"- {error}")
+            for error in data.get("errors", []):
+                st.write(f"- {error}")
             if data.get("sql"):
                 with st.expander("Generated SQL"):
                     st.code(data["sql"], language="sql")
@@ -88,15 +86,15 @@ def show_answer(payload):
                     st.bar_chart(chart_frame)
         with st.expander("Generated SQL"):
             st.code(data["sql"], language="sql")
-        if data.get("warnings"):
-            for warning in data["warnings"]:
-                st.caption(warning)
+        for warning in data.get("warnings", []):
+            st.caption(warning)
 
     elif kind == "clarification":
         st.info(payload["text"])
         for i, option in enumerate(payload.get("options", []), 1):
             st.markdown(f"**{i}. {option['label']}**  `({option['metric_name']})`")
-        st.caption("Reply with the option number or the metric you mean.")
+        st.caption("Choose one of the buttons below, or type the option number.")
+
     elif kind == "message":
         st.write(payload["text"])
 
@@ -127,7 +125,10 @@ if "messages" not in st.session_state:
     }]
 if "pending" not in st.session_state:
     st.session_state.pending = None
+if "selected_metric_choice" not in st.session_state:
+    st.session_state.selected_metric_choice = None
 
+# Render conversation history.
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         if message["role"] == "user":
@@ -135,40 +136,87 @@ for message in st.session_state.messages:
         else:
             show_answer(message["payload"])
 
+# Clarification choices are real buttons, not just numbered text.
+if st.session_state.pending:
+    st.markdown("#### Choose the sales definition")
+    options = st.session_state.pending["options"]
+    cols = st.columns(min(2, len(options)))
+    for i, option in enumerate(options):
+        with cols[i % len(cols)]:
+            if st.button(
+                f"Option {i + 1}: {option['label']}",
+                key=f"metric_choice_{i}_{option['metric_name']}",
+                use_container_width=True,
+            ):
+                st.session_state.selected_metric_choice = {
+                    "metric_name": option["metric_name"],
+                    "label": option["label"],
+                    "number": i + 1,
+                }
+                st.rerun()
+
 question = st.chat_input("Ask EvoQuery a question...")
-if question:
-    st.session_state.messages.append({"role": "user", "content": question})
+
+# A button selection and a typed reply use the same processing path.
+button_choice = st.session_state.selected_metric_choice
+if button_choice:
+    st.session_state.selected_metric_choice = None
+    user_input = str(button_choice["number"])
+    chosen_metric_from_button = button_choice["metric_name"]
+    display_input = f"Selected option {button_choice['number']}: {button_choice['label']}"
+elif question:
+    user_input = question
+    chosen_metric_from_button = None
+    display_input = question
+else:
+    user_input = None
+    chosen_metric_from_button = None
+    display_input = None
+
+if user_input is not None:
+    st.session_state.messages.append({"role": "user", "content": display_input})
     with st.chat_message("user"):
-        st.write(question)
+        st.write(display_input)
 
     pending = st.session_state.pending
     with st.chat_message("assistant"):
         try:
-            with st.spinner("Understanding your question..."):
+            with st.status("Working on your question...", expanded=True) as progress:
                 if pending:
-                    chosen = resolve_metric_choice(question, pending["options"], tokenizer, llm_model)
+                    progress.update(label="Resolving your clarification...", state="running")
+                    if chosen_metric_from_button:
+                        chosen = chosen_metric_from_button
+                    else:
+                        # Exact option matching only. Avoid an extra LLM call for "2".
+                        chosen = resolve_metric_choice(user_input, pending["options"], None, None)
+
                     if not chosen:
                         payload = {
                             "kind": "clarification",
-                            "text": "I couldn't match that reply to one of the options. Please reply with an option number or its metric name.",
+                            "text": "I couldn't match that reply. Please click an option button or enter its number.",
                             "options": pending["options"],
                         }
                     else:
                         st.session_state.pending = None
                         if pending["kind"] == "comparison":
+                            progress.update(label="Calculating the comparison...", state="running")
                             details = dict(pending["details"])
                             details["metric"] = chosen
                             result = run_comparison(details, conn)
                             payload = {"kind": "comparison", "data": result}
                         else:
+                            progress.update(label="Generating and validating SQL...", state="running")
                             result = execute_question(
                                 pending["question"], chosen, conn, metric_catalog,
                                 schema_catalog, relationship_catalog, tokenizer, llm_model,
                             )
                             payload = {"kind": "query", "question": pending["question"], "data": result}
-                elif is_comparison_question(question):
-                    comparison = extract_comparison_request(question, tokenizer, llm_model)
+
+                elif is_comparison_question(user_input):
+                    progress.update(label="Interpreting the date ranges...", state="running")
+                    comparison = extract_comparison_request(user_input, tokenizer, llm_model)
                     if comparison["status"] == "ready":
+                        progress.update(label="Calculating the comparison...", state="running")
                         result = run_comparison(comparison["details"], conn)
                         payload = {"kind": "comparison", "data": result}
                     elif comparison["status"] == "clarification_required":
@@ -182,31 +230,40 @@ if question:
                         }
                     else:
                         payload = {"kind": "message", "text": comparison.get("message", "Please clarify the two date ranges.")}
+
                 else:
+                    progress.update(label="Matching your question to a metric...", state="running")
                     decision = understand_query(
-                        question, metric_catalog, index, metric_mapping,
+                        user_input, metric_catalog, index, metric_mapping,
                         embedding_model, tokenizer, llm_model,
                     )
                     if decision["status"] == "clear":
+                        progress.update(label="Generating, validating, and running SQL...", state="running")
                         result = execute_question(
-                            question, decision["selected_metric"], conn, metric_catalog,
+                            user_input, decision["selected_metric"], conn, metric_catalog,
                             schema_catalog, relationship_catalog, tokenizer, llm_model,
                         )
-                        payload = {"kind": "query", "question": question, "data": result}
+                        payload = {"kind": "query", "question": user_input, "data": result}
                     elif decision["status"] == "clarification_required":
                         st.session_state.pending = {
-                            "kind": "query", "question": question,
+                            "kind": "query", "question": user_input,
                             "options": decision["options"],
                         }
                         payload = {
-                            "kind": "clarification",
-                            "text": decision.get("clarification_question", "Could you clarify what you mean?"),
+                            "kind": "clarification", "text": decision.get("clarification_question", "Could you clarify what you mean?"),
                             "options": decision["options"],
                         }
                     else:
                         payload = {"kind": "message", "text": decision.get("reason", "Please rephrase your question with more detail.")}
+
+                progress.update(label="Finished.", state="complete", expanded=False)
+
         except Exception as exc:
-            payload = {"kind": "message", "text": f"EvoQuery encountered an error while processing that question: {exc}"}
+            print("[EvoQuery request error] " + traceback.format_exc(), flush=True)
+            payload = {
+                "kind": "message",
+                "text": f"EvoQuery encountered an error: {type(exc).__name__}: {exc}. Please try again; the error has been logged.",
+            }
 
         show_answer(payload)
         add_assistant(payload)
