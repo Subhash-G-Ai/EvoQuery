@@ -270,7 +270,23 @@ if user_input is not None:
                     seller_metric_available = (
                         "seller_order_count" in set(metric_catalog["metric_name"].astype(str))
                     )
-                    if seller_order_intent and seller_metric_available:
+                    # Route unique-customer counts at the app boundary, before
+                    # semantic retrieval or the LLM classifier can abstain.
+                    unique_customer_intent = bool(re.search(
+                        r"\b(unique|distinct)\s+customers?\b|\b(customers?\s+(?:who|that)\s+(?:have\s+)?placed\s+orders?)\b",
+                        q_lower,
+                    ))
+                    unique_customer_metric_available = (
+                        "unique_customer_count" in set(metric_catalog["metric_name"].astype(str))
+                    )
+                    if unique_customer_intent and unique_customer_metric_available:
+                        print("[EvoQuery routing] unique_customer_count selected by deterministic app rule", flush=True)
+                        decision = {
+                            "status": "clear",
+                            "selected_metric": "unique_customer_count",
+                            "reason": "Unique-customer count intent; count distinct customer IDs.",
+                        }
+                    elif seller_order_intent and seller_metric_available:
                         print("[EvoQuery routing] seller_order_count selected by deterministic app rule", flush=True)
                         decision = {
                             "status": "clear",
