@@ -784,15 +784,28 @@ def _build_deterministic_seller_order_sql(question: str, plan: dict):
 def execute_question(question: str, metric_name: str, conn, metric_catalog, schema_catalog,
                      relationship_catalog, tokenizer, llm_model):
     plan = build_sql_plan(question, metric_name, metric_catalog, schema_catalog, relationship_catalog)
+    print(
+        "[EvoQuery SQL debug] execute_question entry: "
+        + f"requested_metric={metric_name!r}, plan_metric={plan.get('metric')!r}, "
+        + f"group_by={plan.get('group_by')!r}, question={question!r}",
+        flush=True,
+    )
     schema_context = retrieve_schema_for_plan(plan, schema_catalog)
     deterministic = _build_deterministic_seller_order_sql(question, plan)
+    route = "seller_order" if deterministic is not None else None
     if deterministic is None:
         deterministic = _build_deterministic_time_series_sql(question, plan, conn)
+        if deterministic is not None:
+            route = "time_series"
     if deterministic is None:
         deterministic = _build_deterministic_simple_aggregate_sql(question, plan)
+        if deterministic is not None:
+            route = "simple_aggregate"
     if deterministic:
         sql, sql_params = deterministic
+        print(f"[EvoQuery SQL debug] deterministic route={route}; sql={sql!r}", flush=True)
     else:
+        print("[EvoQuery SQL debug] no deterministic route matched; calling Qwen SQL generator", flush=True)
         sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
         sql_params = []
         # Small local models sometimes wrap SQL in Markdown or bold function names.
