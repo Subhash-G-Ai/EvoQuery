@@ -1,5 +1,18 @@
+import os
+
 import streamlit as st
 import pandas as pd
+
+# Streamlit Secrets are not automatically exported as environment variables.
+# Bridge the optional deployment settings for the existing backend loader.
+try:
+    for secret_name in ("EVOQUERY_DATASET_REPO", "HF_TOKEN"):
+        secret_value = st.secrets.get(secret_name)
+        if secret_value:
+            os.environ[secret_name] = str(secret_value)
+except Exception:
+    # Local runs without a secrets.toml can still use ordinary environment vars.
+    pass
 
 from evoquery import (
     DATA_DIR, load_metric_catalog, load_database, load_models,
