@@ -100,7 +100,7 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         )
         self.assertEqual(len(frame), 3)
         self.assertIn("oi.product_id = p.product_id", sql)
-        self.assertIn("ct.product_category_name = p.product_category_name", sql)
+        self.assertIn("p.product_category_name = ct.product_category_name", sql)
 
     def test_electronics_filter_uses_category_values_and_correct_join(self):
         frame, sql = self.run_plan("Show total order value for electronics", "order_value")
