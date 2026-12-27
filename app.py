@@ -91,7 +91,7 @@ try:
 except FileNotFoundError as exc:
     st.error("The Olist dataset is not installed in this application yet.")
     st.write(str(exc))
-    st.markdown("Configure `EVOQUERY_DATASET_REPO` in your Space Variables with the public dataset repository ID that contains `olist_dataset.zip`.")
+    st.markdown("Configure `EVOQUERY_DATASET_REPO` in Streamlit Secrets with the public dataset repository ID that contains `olist_dataset.zip`.")
     st.markdown("Dataset source: [Olist Brazilian E-Commerce Dataset](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)")
     st.stop()
 except Exception as exc:
