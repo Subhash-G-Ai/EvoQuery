@@ -1,0 +1,319 @@
+[
+  {
+    "metric_name": "gross_item_sales",
+    "description": "Total monetary sales from order items, excluding freight. Used for overall item sales and sales trends.",
+    "sql_expression": "SUM(oi.price)",
+    "required_tables": [
+      "order_items"
+    ],
+    "synonyms": [
+      "total item sales",
+      "overall item sales",
+      "gross product sales",
+      "total sales excluding freight",
+      "monthly sales",
+      "yearly sales",
+      "sales trends over time"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "freight_value",
+    "description": "Total shipping charges associated with order items.",
+    "sql_expression": "SUM(oi.freight_value)",
+    "required_tables": [
+      "order_items"
+    ],
+    "synonyms": [
+      "shipping charges",
+      "shipping cost"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "order_value",
+    "description": "Total item prices plus freight charges.",
+    "sql_expression": "SUM(oi.price + oi.freight_value)",
+    "required_tables": [
+      "order_items"
+    ],
+    "synonyms": [
+      "total order value"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "recorded_payments",
+    "description": "Total value recorded in payment transactions.",
+    "sql_expression": "SUM(op.payment_value)",
+    "required_tables": [
+      "order_payments"
+    ],
+    "synonyms": [
+      "payment amount",
+      "total payments"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "delivered_item_sales",
+    "description": "Total item sales excluding freight, counting only items belonging to delivered orders.",
+    "sql_expression": "SUM(CASE WHEN o.order_status = 'delivered' THEN oi.price ELSE 0 END)",
+    "required_tables": [
+      "order_items",
+      "orders"
+    ],
+    "synonyms": [
+      "delivered sales",
+      "sales from delivered orders",
+      "revenue from delivered orders",
+      "total delivered item sales"
+    ],
+    "filters": null
+  },
+  {
+    "metric_name": "order_count",
+    "description": "Number of distinct orders.",
+    "sql_expression": "COUNT(DISTINCT o.order_id)",
+    "required_tables": [
+      "orders"
+    ],
+    "synonyms": [
+      "number of orders",
+      "total orders",
+      "number of orders placed",
+      "total orders placed"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "unique_customer_count",
+    "description": "Number of distinct customers based on customer_unique_id.",
+    "sql_expression": "COUNT(DISTINCT c.customer_unique_id)",
+    "required_tables": [
+      "customers"
+    ],
+    "synonyms": [
+      "total unique customers",
+      "unique customers",
+      "number of unique customers",
+      "distinct customers",
+      "customers who placed orders"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "repeat_customer_count",
+    "description": "Number of distinct customers who placed more than one distinct order. Does not mean all unique customers.",
+    "sql_expression": "\n            SELECT COUNT(*)\n            FROM (\n                SELECT c.customer_unique_id\n                FROM customers c\n                JOIN orders o\n                    ON c.customer_id = o.customer_id\n                GROUP BY c.customer_unique_id\n                HAVING COUNT(DISTINCT o.order_id) > 1\n            )\n        ",
+    "required_tables": [
+      "customers",
+      "orders"
+    ],
+    "synonyms": [
+      "returning customers",
+      "repeat buyers",
+      "customers with multiple orders",
+      "customers who ordered more than once",
+      "number of repeat buyers"
+    ],
+    "filters": "Count unique customers with more than one distinct order"
+  },
+  {
+    "metric_name": "average_orders_per_customer",
+    "description": "Average number of distinct orders per unique customer.",
+    "sql_expression": "COUNT(DISTINCT o.order_id) * 1.0 / COUNT(DISTINCT c.customer_unique_id)",
+    "required_tables": [
+      "customers",
+      "orders"
+    ],
+    "synonyms": [
+      "orders per customer",
+      "customer purchase frequency"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "unique_product_count",
+    "description": "Number of distinct products in the product catalog.",
+    "sql_expression": "COUNT(DISTINCT p.product_id)",
+    "required_tables": [
+      "products"
+    ],
+    "synonyms": [
+      "total products",
+      "product count"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "average_product_price",
+    "description": "Average listed item price across order items.",
+    "sql_expression": "AVG(oi.price)",
+    "required_tables": [
+      "order_items"
+    ],
+    "synonyms": [
+      "average selling price",
+      "mean product price"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "top_selling_products",
+    "description": "Ranks products by the number of times they were purchased. Measures purchase frequency or product popularity, not monetary sales or revenue.",
+    "sql_expression": "COUNT(oi.order_item_id)",
+    "required_tables": [
+      "order_items",
+      "products"
+    ],
+    "synonyms": [
+      "best selling products",
+      "most purchased products",
+      "most frequently purchased products",
+      "popular products by purchase count",
+      "products with highest order frequency"
+    ],
+    "filters": "Group by product_id; order descending"
+  },
+  {
+    "metric_name": "average_order_value",
+    "description": "Average item price plus freight per distinct order.",
+    "sql_expression": "\n            SELECT AVG(order_total)\n            FROM (\n                SELECT oi.order_id,\n                       SUM(oi.price + oi.freight_value) AS order_total\n                FROM order_items oi\n                GROUP BY oi.order_id\n            )\n        ",
+    "required_tables": [
+      "orders",
+      "order_items"
+    ],
+    "synonyms": [
+      "average order amount",
+      "average basket value"
+    ],
+    "filters": "Calculate item price plus freight per order, then average"
+  },
+  {
+    "metric_name": "canceled_order_count",
+    "description": "Number of distinct orders with canceled status.",
+    "sql_expression": "COUNT(DISTINCT CASE WHEN o.order_status = 'canceled' THEN o.order_id END)",
+    "required_tables": [
+      "orders"
+    ],
+    "synonyms": [
+      "canceled orders",
+      "cancelled orders",
+      "number of canceled orders",
+      "number of cancelled orders"
+    ],
+    "filters": null
+  },
+  {
+    "metric_name": "delivered_order_count",
+    "description": "Number of distinct orders with delivered status.",
+    "sql_expression": "COUNT(DISTINCT CASE WHEN o.order_status = 'delivered' THEN o.order_id END)",
+    "required_tables": [
+      "orders"
+    ],
+    "synonyms": [
+      "completed orders",
+      "successfully delivered orders",
+      "number of delivered orders"
+    ],
+    "filters": null
+  },
+  {
+    "metric_name": "order_cancellation_rate",
+    "description": "Percentage of distinct orders with canceled status, divided by all distinct orders and multiplied by 100.",
+    "sql_expression": "100.0 * COUNT(DISTINCT CASE WHEN o.order_status = 'canceled' THEN o.order_id END) / NULLIF(COUNT(DISTINCT o.order_id), 0)",
+    "required_tables": [
+      "orders"
+    ],
+    "synonyms": [
+      "cancellation percentage",
+      "cancel rate"
+    ],
+    "filters": null
+  },
+  {
+    "metric_name": "unique_seller_count",
+    "description": "Number of distinct sellers in the seller catalog.",
+    "sql_expression": "COUNT(DISTINCT s.seller_id)",
+    "required_tables": [
+      "sellers"
+    ],
+    "synonyms": [
+      "total sellers",
+      "seller count"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "sales_per_seller",
+    "description": "Total item sales grouped by seller.",
+    "sql_expression": "SUM(oi.price)",
+    "required_tables": [
+      "order_items",
+      "sellers"
+    ],
+    "synonyms": [
+      "seller sales",
+      "seller revenue"
+    ],
+    "filters": "Group by seller_id; no freight included"
+  },
+  {
+    "metric_name": "average_review_score",
+    "description": "Average customer review score.",
+    "sql_expression": "AVG(r.review_score)",
+    "required_tables": [
+      "order_reviews"
+    ],
+    "synonyms": [
+      "average rating",
+      "customer satisfaction score"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "positive_review_percentage",
+    "description": "Percentage of reviews with a score of 4 or 5.",
+    "sql_expression": "100.0 * SUM(CASE WHEN r.review_score >= 4 THEN 1 ELSE 0 END) / COUNT(*)",
+    "required_tables": [
+      "order_reviews"
+    ],
+    "synonyms": [
+      "positive ratings percentage",
+      "good review rate"
+    ],
+    "filters": "Review score >= 4 is defined as positive"
+  },
+  {
+    "metric_name": "review_count",
+    "description": "Number of review records.",
+    "sql_expression": "COUNT(*)",
+    "required_tables": [
+      "order_reviews"
+    ],
+    "synonyms": [
+      "total reviews",
+      "number of ratings"
+    ],
+    "filters": "None by default"
+  },
+  {
+    "metric_name": "product_sales",
+    "description": "Monetary revenue grouped by individual product or product category. Used for product-level and category-level revenue comparisons.",
+    "sql_expression": "SUM(oi.price)",
+    "required_tables": [
+      "products",
+      "order_items"
+    ],
+    "synonyms": [
+      "sales per product",
+      "revenue by product",
+      "product revenue",
+      "top products by sales",
+      "highest revenue products",
+      "monetary sales per product"
+    ],
+    "filters": []
+  }
+]

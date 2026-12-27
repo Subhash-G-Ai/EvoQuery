@@ -1,0 +1,672 @@
+"""EvoQuery backend extracted and adapted from the user's Colab notebook."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import zipfile
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import faiss
+import numpy as np
+import pandas as pd
+import sqlglot
+import torch
+from sqlglot import exp
+from sentence_transformers import SentenceTransformer
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("EVOQUERY_DATA_DIR", BASE_DIR / "data"))
+METRIC_CATALOG_PATH = BASE_DIR / "metric_catalog.json"
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+LLM_MODEL_NAME = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+
+CSV_TABLES = {
+    "sellers": "olist_sellers_dataset.csv",
+    "category_translation": "product_category_name_translation.csv",
+    "customers": "olist_customers_dataset.csv",
+    "geolocation": "olist_geolocation_dataset.csv",
+    "orders": "olist_orders_dataset.csv",
+    "order_items": "olist_order_items_dataset.csv",
+    "order_payments": "olist_order_payments_dataset.csv",
+    "order_reviews": "olist_order_reviews_dataset.csv",
+    "products": "olist_products_dataset.csv",
+}
+
+RELATIONSHIPS = [
+    ("orders", "customer_id", "customers", "customer_id"),
+    ("order_items", "order_id", "orders", "order_id"),
+    ("order_items", "product_id", "products", "product_id"),
+    ("order_items", "seller_id", "sellers", "seller_id"),
+    ("order_payments", "order_id", "orders", "order_id"),
+    ("order_reviews", "order_id", "orders", "order_id"),
+    ("products", "product_category_name", "category_translation", "product_category_name"),
+]
+
+TABLE_ALIASES = {
+    "oi": "order_items", "o": "orders", "s": "sellers",
+    "p": "products", "c": "customers", "op": "order_payments",
+    "r": "order_reviews", "ct": "category_translation",
+}
+GROUPING_MAP = {
+    "seller": ("sellers", "seller_id"),
+    "product": ("products", "product_id"),
+    "customer": ("customers", "customer_id"),
+    "category": ("products", "product_category_name"),
+}
+SALES_METRICS = ["gross_item_sales", "order_value", "recorded_payments"]
+COMPARISON_EXPRESSIONS = {
+    "gross_item_sales": ("oi.price", "order_items"),
+    "order_value": ("(oi.price + oi.freight_value)", "order_items"),
+    "delivered_item_sales": ("CASE WHEN o.order_status = 'delivered' THEN oi.price ELSE 0 END", "order_items"),
+    "recorded_payments": ("op.payment_value", "order_payments"),
+    "product_sales": ("oi.price", "order_items"),
+}
+
+
+def load_metric_catalog() -> pd.DataFrame:
+    with open(METRIC_CATALOG_PATH, "r", encoding="utf-8") as f:
+        rows = json.load(f)
+    return pd.DataFrame(rows)
+
+
+def _extract_dataset_archive(archive_path: Path, data_dir: Path) -> None:
+    """Safely extract only the nine expected CSV files from the Olist archive."""
+    expected = set(CSV_TABLES.values())
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive_path) as archive:
+        members = {Path(info.filename).name: info for info in archive.infolist()
+                   if not info.is_dir() and Path(info.filename).name in expected}
+        absent = expected - set(members)
+        if absent:
+            raise FileNotFoundError("Dataset archive is missing: " + ", ".join(sorted(absent)))
+        for filename, info in members.items():
+            # Read by archive member, write to the fixed data directory; no archive paths are trusted.
+            target = data_dir / filename
+            with archive.open(info) as source, target.open("wb") as destination:
+                import shutil
+                shutil.copyfileobj(source, destination)
+
+
+def load_database(data_dir: str | Path = DATA_DIR):
+    """Load the nine Olist CSVs into an in-memory DuckDB instance.
+
+    A public Hugging Face Dataset repo can contain either the nine CSVs or
+    one file named olist_dataset.zip. The archive is downloaded and extracted
+    automatically on first startup.
+    """
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    missing = [filename for filename in CSV_TABLES.values() if not (data_dir / filename).is_file()]
+
+    if missing and os.getenv("EVOQUERY_DATASET_REPO"):
+        from huggingface_hub import snapshot_download
+        snapshot_download(
+            repo_id=os.environ["EVOQUERY_DATASET_REPO"],
+            repo_type="dataset",
+            local_dir=str(data_dir),
+            allow_patterns=["olist_dataset.zip", *CSV_TABLES.values(), "README.md"],
+            token=os.getenv("HF_TOKEN") or None,
+        )
+        missing = [filename for filename in CSV_TABLES.values() if not (data_dir / filename).is_file()]
+
+    archive_path = Path(os.getenv("EVOQUERY_DATASET_ARCHIVE", BASE_DIR / "olist_dataset.zip"))
+    downloaded_archive = data_dir / "olist_dataset.zip"
+    if missing and downloaded_archive.is_file():
+        _extract_dataset_archive(downloaded_archive, data_dir)
+        missing = [filename for filename in CSV_TABLES.values() if not (data_dir / filename).is_file()]
+    elif missing and archive_path.is_file():
+        _extract_dataset_archive(archive_path, data_dir)
+        missing = [filename for filename in CSV_TABLES.values() if not (data_dir / filename).is_file()]
+
+    if missing:
+        raise FileNotFoundError(
+            "Missing Olist CSV files: " + ", ".join(missing) +
+            ". Upload olist_dataset.zip or the nine CSV files to the configured public dataset repository, "
+            "then set EVOQUERY_DATASET_REPO in the Space Variables."
+        )
+
+    conn = duckdb.connect(database=":memory:")
+    for table, filename in CSV_TABLES.items():
+        path = str(data_dir / filename)
+        conn.execute(
+            f'CREATE TABLE "{table}" AS SELECT * FROM read_csv_auto(?, header=true)',
+            [path],
+        )
+
+    # Match the category translations added in the notebook.
+    conn.execute("""
+        INSERT INTO category_translation
+        SELECT * FROM (VALUES
+            ('portateis_cozinha_e_preparadores_de_alimentos', 'portable_kitchen_food_processors'),
+            ('pc_gamer', 'gaming_computers')
+        ) AS t(product_category_name, product_category_name_english)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM category_translation c
+            WHERE c.product_category_name = t.product_category_name
+        )
+    """)
+
+    schema_rows = []
+    for table in CSV_TABLES:
+        desc = conn.execute(f'DESCRIBE "{table}"').fetchdf()
+        for _, row in desc.iterrows():
+            schema_rows.append({
+                "table_name": table,
+                "column_name": row["column_name"],
+                "data_type": row["column_type"],
+            })
+    schema_catalog = pd.DataFrame(schema_rows)
+    relationship_catalog = pd.DataFrame([
+        {
+            "child_table": child,
+            "child_column": f"{child}.{child_col}",
+            "parent_table": parent,
+            "parent_column": f"{parent}.{parent_col}",
+            "join_condition": f"{child}.{child_col} = {parent}.{parent_col}",
+        }
+        for child, child_col, parent, parent_col in RELATIONSHIPS
+    ])
+    return conn, schema_catalog, relationship_catalog
+
+
+def load_models():
+    """Load the two models once per Streamlit process."""
+    embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    qwen_tokenizer = AutoTokenizer.from_pretrained(LLM_MODEL_NAME)
+    qwen_model = AutoModelForCausalLM.from_pretrained(
+        LLM_MODEL_NAME,
+        torch_dtype=dtype,
+        device_map="auto",
+        low_cpu_mem_usage=True,
+    )
+    return embedding_model, qwen_tokenizer, qwen_model
+
+
+def build_metric_index(metric_catalog: pd.DataFrame, embedding_model):
+    rows = metric_catalog.to_dict(orient="records")
+    texts = []
+    for row in rows:
+        synonyms = row.get("synonyms") or []
+        if isinstance(synonyms, str):
+            synonyms = [synonyms]
+        texts.append(
+            f"Metric: {row['metric_name']}. Description: {row['description']}. "
+            f"Synonyms: {', '.join(map(str, synonyms))}"
+        )
+    vectors = embedding_model.encode(texts, convert_to_numpy=True).astype("float32")
+    faiss.normalize_L2(vectors)
+    idx = faiss.IndexFlatIP(vectors.shape[1])
+    idx.add(vectors)
+    return idx, rows
+
+
+def search_metrics(question: str, index, metric_mapping: list[dict], embedding_model, k: int = 5):
+    vector = embedding_model.encode([question], convert_to_numpy=True).astype("float32")
+    faiss.normalize_L2(vector)
+    scores, indices = index.search(vector, min(k, len(metric_mapping)))
+    rows = []
+    for score, idx in zip(scores[0], indices[0]):
+        if idx < 0:
+            continue
+        metric = metric_mapping[int(idx)]
+        rows.append({
+            "metric_name": metric["metric_name"],
+            "description": metric["description"],
+            "similarity_score": float(score),
+            "faiss_index": int(idx),
+        })
+    return pd.DataFrame(rows)
+
+
+def rerank_metrics(question: str, candidates: pd.DataFrame) -> pd.DataFrame:
+    q = question.lower()
+    results = candidates.copy()
+    results["rerank_score"] = results["similarity_score"].astype(float)
+
+    def boost(metric, amount):
+        results.loc[results["metric_name"] == metric, "rerank_score"] += amount
+
+    def penalize(metric, amount):
+        results.loc[results["metric_name"] == metric, "rerank_score"] -= amount
+
+    if re.search(r"\b(item sales|total item sales|sales excluding freight)\b", q):
+        boost("gross_item_sales", 0.80); penalize("product_sales", 0.30)
+    elif re.search(r"\b(sales by product|sales by category|revenue by product|revenue by category|sales per product|product-level revenue)\b", q):
+        boost("product_sales", 0.80); penalize("gross_item_sales", 0.30)
+
+    if re.search(r"\b(how many orders|number of orders|total orders|orders placed)\b", q):
+        boost("order_count", 0.80); penalize("delivered_order_count", 0.30); penalize("canceled_order_count", 0.30)
+    if re.search(r"\b(delivered orders|completed orders|successfully delivered orders)\b", q):
+        boost("delivered_order_count", 0.80)
+    if re.search(r"\b(canceled orders|cancelled orders|number of canceled|number of cancelled)\b", q):
+        boost("canceled_order_count", 0.80); penalize("order_cancellation_rate", 0.30)
+    if re.search(r"\b(unique customers|distinct customers|total customers|customers who placed orders)\b", q):
+        boost("unique_customer_count", 0.80); penalize("repeat_customer_count", 0.35)
+    if re.search(r"\b(repeat customers|returning customers|multiple orders|ordered more than once|repeat buyers)\b", q):
+        boost("repeat_customer_count", 0.80); penalize("unique_customer_count", 0.35)
+    if re.search(r"\b(delivered sales|sales from delivered orders)\b", q):
+        boost("delivered_item_sales", 0.90); penalize("gross_item_sales", 0.30)
+    if re.search(r"\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders canceled|proportion of canceled orders)\b", q):
+        boost("order_cancellation_rate", 0.90); penalize("canceled_order_count", 0.30)
+    time_intent = bool(re.search(r"\b(monthly|month|yearly|year|quarterly|quarter|weekly|week|daily|day|trends?|over time|growth)\b", q))
+    revenue_intent = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", q))
+    if time_intent and revenue_intent:
+        boost("gross_item_sales", 0.40)
+    if re.search(r"\b(sales|revenue)\b", q) and re.search(r"\b(sellers?|vendors?)\b", q):
+        boost("sales_per_seller", 0.75)
+    return results.sort_values("rerank_score", ascending=False).reset_index(drop=True)
+
+
+def parse_catalog_tables(value):
+    if isinstance(value, str):
+        try:
+            value = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            value = [value]
+    return list(value) if isinstance(value, (list, tuple, set)) else []
+
+
+def build_schema_graph(relationship_catalog: pd.DataFrame):
+    graph: dict[str, list] = {}
+    for _, row in relationship_catalog.iterrows():
+        child, parent = row["child_table"], row["parent_table"]
+        graph.setdefault(child, []); graph.setdefault(parent, [])
+        child_col = str(row["child_column"]).split(".")[-1]
+        parent_col = str(row["parent_column"]).split(".")[-1]
+        edge = {
+            "child_table": child, "parent_table": parent,
+            "child_column": child_col, "parent_column": parent_col,
+            "join_condition": f"{child}.{child_col} = {parent}.{parent_col}",
+        }
+        graph[child].append((parent, edge)); graph[parent].append((child, edge))
+    return graph
+
+
+def find_join_paths(required_tables, relationship_catalog: pd.DataFrame):
+    from collections import deque
+    graph = build_schema_graph(relationship_catalog)
+    if not required_tables:
+        return [], []
+    connected = {required_tables[0]}
+    all_edges, all_tables = [], {required_tables[0]}
+    for target in required_tables[1:]:
+        if target in connected:
+            continue
+        queue = deque((table, []) for table in connected)
+        visited = set(connected)
+        found = None
+        while queue:
+            current, path = queue.popleft()
+            if current == target:
+                found = path
+                break
+            for neighbor, edge in graph.get(current, []):
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    queue.append((neighbor, path + [(neighbor, edge)]))
+        if found is None:
+            raise ValueError(f"No join path found to table: {target}")
+        for table, edge in found:
+            key = (edge["child_table"], edge["parent_table"], edge["child_column"], edge["parent_column"])
+            keys = {(e["child_table"], e["parent_table"], e["child_column"], e["parent_column"]) for e in all_edges}
+            if key not in keys:
+                all_edges.append(edge)
+            connected.add(table); all_tables.add(table)
+    return all_edges, list(all_tables)
+
+
+def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame,
+                   schema_catalog: pd.DataFrame, relationship_catalog: pd.DataFrame):
+    q = question.lower()
+    rows = metric_catalog[metric_catalog.metric_name == metric_name]
+    if rows.empty:
+        raise ValueError(f"Metric not found: {metric_name}")
+    metric = rows.iloc[0]
+    required = parse_catalog_tables(metric["required_tables"])
+    expression = str(metric["sql_expression"])
+    group_by, additional = [], []
+
+    grouping_requested = bool(re.search(r"\b(by|per|each|grouped by)\b", q))
+    if re.search(r"\b(category|categories)\b", q):
+        group_by.append("category_translation.product_category_name_english")
+        additional.extend(["products", "category_translation"])
+    elif re.search(r"\b(monthly|month|yearly|year|quarterly|quarter|weekly|week|daily|day)\b", q):
+        if re.search(r"\b(monthly|month)\b", q): unit = "month"
+        elif re.search(r"\b(yearly|year)\b", q): unit = "year"
+        elif re.search(r"\b(quarterly|quarter)\b", q): unit = "quarter"
+        elif re.search(r"\b(weekly|week)\b", q): unit = "week"
+        else: unit = "day"
+        group_by.append(f"DATE_TRUNC('{unit}', orders.order_purchase_timestamp)")
+        additional.append("orders")
+    elif grouping_requested:
+        for entity, (table, column) in GROUPING_MAP.items():
+            if re.search(rf"\b{entity}s?\b", q):
+                group_by.append(f"{table}.{column}")
+                if table not in required: additional.append(table)
+                break
+
+    expression_columns = re.findall(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b", expression)
+    expression_tables = list(dict.fromkeys(TABLE_ALIASES.get(alias, alias) for alias, _ in expression_columns))
+    selected_candidates = list(dict.fromkeys(required + additional + expression_tables))
+
+    for col_ref in group_by:
+        if col_ref.startswith("DATE_TRUNC"): continue
+        table, col = col_ref.split(".", 1)
+        exists = ((schema_catalog.table_name == table) & (schema_catalog.column_name == col)).any()
+        if not exists: raise ValueError(f"Grouping column not found: {col_ref}")
+
+    join_edges, all_tables = find_join_paths(selected_candidates, relationship_catalog)
+    if re.search(r"\b(highest|top|most|largest)\b", q): direction = "DESC"
+    elif re.search(r"\b(lowest|bottom|least|smallest)\b", q): direction = "ASC"
+    else: direction = None
+    limit_match = re.search(r"\b(?:top|bottom|first)\s+(\d+)\b", q)
+    limit = int(limit_match.group(1)) if limit_match else None
+    order_by = {"expression": expression, "direction": direction} if direction else None
+    filter_intent = None
+    if re.search(r"\b(where|during|between|after|before|delivered|canceled|cancelled|in \d{4})\b", q):
+        filter_intent = "Interpret requested filters using actual schema columns. Preserve conditions already included in the metric expression."
+
+    return {
+        "original_question": question, "metric": metric_name,
+        "metric_description": metric["description"], "metric_expression": expression,
+        "metric_columns": [
+            {"table": TABLE_ALIASES.get(a, a), "column": c, "reference": f"{TABLE_ALIASES.get(a, a)}.{c}"}
+            for a, c in expression_columns
+        ],
+        "required_tables": required, "additional_tables": additional,
+        "selected_tables": all_tables,
+        "joins": [edge["join_condition"] for edge in join_edges],
+        "group_by": group_by,
+        "filters": {"needs_interpretation": filter_intent is not None, "instruction": filter_intent},
+        "order_by": order_by, "limit": limit, "fanout_risks": [],
+    }
+
+
+def retrieve_schema_for_plan(sql_plan: dict, schema_catalog: pd.DataFrame):
+    parts = []
+    for table in sql_plan["selected_tables"]:
+        rows = schema_catalog[schema_catalog.table_name == table]
+        if rows.empty: continue
+        cols = [f"{r.column_name} ({r.data_type})" for r in rows.itertuples()]
+        parts.append(f"TABLE: {table}\nCOLUMNS: {', '.join(cols)}")
+    parts.append("MANDATORY GROUP BY COLUMNS: " + ", ".join(sql_plan["group_by"]))
+    parts.append("MANDATORY JOINS: " + ", ".join(sql_plan["joins"]))
+    return "\n\n".join(parts)
+
+
+def validate_sql(query: str, schema_catalog: pd.DataFrame, default_limit: int = 100):
+    errors, warnings = [], []
+    if not isinstance(query, str) or not query.strip():
+        return {"valid": False, "errors": ["SQL query is empty."], "warnings": [], "validated_sql": None}
+    try:
+        statements = [s for s in sqlglot.parse(query, read="duckdb") if s is not None]
+    except Exception as exc:
+        return {"valid": False, "errors": [f"SQL parsing failed: {exc}"], "warnings": [], "validated_sql": None}
+    if len(statements) != 1:
+        return {"valid": False, "errors": ["Multiple SQL statements are not allowed."], "warnings": [], "validated_sql": None}
+    tree = statements[0]
+    if not isinstance(tree, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
+        errors.append("Only SELECT or WITH queries are allowed.")
+    blocked = (exp.Insert, exp.Update, exp.Delete, exp.Drop, exp.Create, exp.Alter, exp.Command)
+    for node in tree.walk():
+        if isinstance(node, blocked): errors.append(f"Blocked SQL operation: {type(node).__name__}")
+
+    known_columns = {}
+    for row in schema_catalog.itertuples():
+        known_columns.setdefault(str(row.table_name).lower(), set()).add(str(row.column_name).lower())
+    known_tables = set(known_columns)
+    cte_columns = {}
+    for cte in tree.find_all(exp.CTE):
+        name = cte.alias_or_name.lower(); select = cte.this
+        if isinstance(select, exp.Select):
+            out = set()
+            for projection in select.expressions:
+                n = projection.alias_or_name
+                if n: out.add(n.lower())
+                elif isinstance(projection, exp.Column): out.add(projection.name.lower())
+            cte_columns[name] = out
+    cte_names = set(cte_columns)
+    alias_mapping = {}
+    for table in tree.find_all(exp.Table):
+        name = table.name.lower(); alias = table.alias.lower() if table.alias else name
+        if name in cte_names: alias_mapping[alias] = name
+        elif name in known_tables: alias_mapping[alias] = name; alias_mapping[name] = name
+        else: errors.append(f"Unknown table: {name}")
+    all_columns = set().union(*known_columns.values(), *cte_columns.values()) if known_columns or cte_columns else set()
+    for col in tree.find_all(exp.Column):
+        name = col.name.lower(); ref = col.table.lower() if col.table else None
+        if name == "*": continue
+        if ref:
+            resolved = alias_mapping.get(ref)
+            if resolved is None: errors.append(f"Unknown table alias or reference: {ref}")
+            elif resolved in cte_columns and name not in cte_columns[resolved]: errors.append(f"Unknown column: {resolved}.{name}")
+            elif resolved in known_columns and name not in known_columns[resolved]: errors.append(f"Unknown column: {resolved}.{name}")
+        elif name not in all_columns:
+            errors.append(f"Unknown column: {name}")
+    if errors:
+        return {"valid": False, "errors": list(dict.fromkeys(errors)), "warnings": warnings, "validated_sql": None}
+    top_select = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
+    if top_select and top_select.args.get("limit") is None:
+        tree = tree.limit(default_limit); warnings.append(f"Default LIMIT {default_limit} added.")
+    return {"valid": True, "errors": [], "warnings": warnings, "validated_sql": tree.sql(dialect="duckdb")}
+
+
+def generate_sql_with_llm(question: str, sql_plan: dict, schema_context: str, tokenizer, llm_model, max_new_tokens: int = 500):
+    system = """You are EvoQuery, a DuckDB SQL generation engine. Generate exactly one read-only SELECT or WITH query. Use ONLY the supplied schema and joins. The SQL plan is authoritative for the metric expression and filters. Define every alias before use. Preserve CASE conditions. Do not invent tables or columns. Include requested GROUP BY columns. Return SQL only, with no Markdown or explanation."""
+    user = f"USER QUESTION:\n{question}\n\nAUTHORITATIVE SQL PLAN:\n{json.dumps(sql_plan, default=str)}\n\nDATABASE SCHEMA:\n{schema_context}\n\nGenerate one syntactically valid DuckDB query."
+    inputs = tokenizer.apply_chat_template(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True,
+    ).to(llm_model.device)
+    input_len = inputs["input_ids"].shape[1]
+    with torch.no_grad():
+        output = llm_model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                                    pad_token_id=tokenizer.eos_token_id)
+    sql = tokenizer.decode(output[0][input_len:], skip_special_tokens=True).strip()
+    sql = re.sub(r"^```(?:sql)?\s*", "", sql, flags=re.I)
+    sql = re.sub(r"\s*```$", "", sql)
+    return sql.strip()
+
+
+def _extract_json(text: str) -> dict:
+    # Prefer a fenced or plain JSON object; tolerate harmless text around it.
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError(f"Qwen did not return a JSON object: {text[:500]}")
+    parsed = json.loads(text[start:end + 1])
+    if not isinstance(parsed, dict): raise ValueError("Qwen response must be a JSON object.")
+    return parsed
+
+
+def qwen_json(prompt: str, tokenizer, llm_model, max_new_tokens: int = 300, system: str = "Return exactly one valid JSON object and no surrounding text.") -> dict:
+    inputs = tokenizer.apply_chat_template(
+        [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True,
+    ).to(llm_model.device)
+    input_len = inputs["input_ids"].shape[1]
+    with torch.no_grad():
+        output = llm_model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                                    pad_token_id=tokenizer.eos_token_id)
+    text = tokenizer.decode(output[0][input_len:], skip_special_tokens=True).strip()
+    return _extract_json(text)
+
+
+def metric_definition(metric_catalog: pd.DataFrame, metric_name: str):
+    rows = metric_catalog[metric_catalog.metric_name == metric_name]
+    if rows.empty: return None
+    row = rows.iloc[0]
+    return {"metric_name": metric_name, "description": str(row.description), "sql_expression": str(row.sql_expression)}
+
+
+def explicit_sales_metric(question: str):
+    q = question.lower()
+    if re.search(r"\b(payment|payments|collected|paid)\b", q): return "recorded_payments"
+    if re.search(r"\b(including|include|with)\s+(the\s+)?freight\b", q): return "order_value"
+    if re.search(r"\b(item\s+sales|product\s+sales)\b|\bexcluding\s+(the\s+)?freight\b|\bwithout\s+(the\s+)?freight\b", q): return "gross_item_sales"
+    if re.search(r"\bdelivered\b", q): return "delivered_item_sales"
+    if re.search(r"\b(sellers?|vendors?)\b", q): return "sales_per_seller"
+    if re.search(r"\b(category|categories|by product|per product)\b", q): return "product_sales"
+    return None
+
+
+def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_mapping,
+                     embedding_model, tokenizer, llm_model):
+    candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
+    ranked = rerank_metrics(question, candidates)
+    context = []
+    for row in ranked.itertuples():
+        definition = metric_definition(metric_catalog, row.metric_name)
+        if definition: context.append(definition | {"similarity_score": float(row.similarity_score), "rerank_score": float(row.rerank_score)})
+    if not context:
+        return {"status": "insufficient_information", "reason": "No metric candidates were retrieved."}
+
+    q = question.lower()
+    sales_intent = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", q))
+    explicit = explicit_sales_metric(question)
+    if sales_intent and explicit:
+        if metric_definition(metric_catalog, explicit):
+            return {"status": "clear", "selected_metric": explicit, "reason": "Explicit business definition."}
+    if sales_intent and explicit is None:
+        definitions = [metric_definition(metric_catalog, name) for name in SALES_METRICS]
+        definitions = [x for x in definitions if x]
+        return {
+            "status": "clarification_required", "reason": "Multiple sales definitions are possible.",
+            "clarification_question": "What do you mean by sales?",
+            "options": [{"metric_name": x["metric_name"], "label": x["description"]} for x in definitions],
+        }
+
+    prompt = f"""Evaluate the user's business question using only these candidate metrics.\nQuestion: {question}\nCandidates: {json.dumps(context)}\nReturn JSON with keys status, selected_metric, reason, clarification_question, options. status must be clear, clarification_required, or insufficient_information. For clear, selected_metric must exactly match one candidate. For clarification_required, provide at least two candidate options with metric_name and label. Do not invent metrics."""
+    try:
+        decision = qwen_json(prompt, tokenizer, llm_model, 300,
+                             "You are a careful business-intent classifier. Return JSON only.")
+        allowed = {x["metric_name"] for x in context}
+        if decision.get("status") == "clear" and decision.get("selected_metric") in allowed:
+            return decision
+        if decision.get("status") == "clarification_required":
+            opts = [o for o in decision.get("options", []) if isinstance(o, dict) and o.get("metric_name") in allowed]
+            if len(opts) >= 2:
+                decision["options"] = opts
+                return decision
+    except Exception:
+        pass
+    return {"status": "insufficient_information", "reason": "I could not confidently map the question to one metric. Please rephrase it or specify the metric."}
+
+
+def resolve_metric_choice(answer: str, options: list[dict], tokenizer=None, llm_model=None):
+    text = answer.strip().lower()
+    for i, option in enumerate(options, 1):
+        name = option["metric_name"].lower()
+        label = option.get("label", "").lower()
+        if text == str(i) or text == name or name.replace("_", " ") in text:
+            return option["metric_name"]
+        # match distinctive terms from option labels
+        terms = [t for t in re.findall(r"[a-z]+", label) if len(t) > 4]
+        if terms and sum(t in text for t in terms) >= min(2, len(terms)):
+            return option["metric_name"]
+    if tokenizer is not None and llm_model is not None:
+        prompt = f"User clarification: {answer}\nOptions: {json.dumps(options)}\nReturn JSON only: {{\"metric_name\": \"exact option metric_name\"}}. Choose only an exact listed option."
+        try:
+            choice = qwen_json(prompt, tokenizer, llm_model, 100)
+            valid = {o["metric_name"] for o in options}
+            if choice.get("metric_name") in valid: return choice["metric_name"]
+        except Exception:
+            pass
+    return None
+
+
+def execute_question(question: str, metric_name: str, conn, metric_catalog, schema_catalog,
+                     relationship_catalog, tokenizer, llm_model):
+    plan = build_sql_plan(question, metric_name, metric_catalog, schema_catalog, relationship_catalog)
+    schema_context = retrieve_schema_for_plan(plan, schema_catalog)
+    sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
+    validation = validate_sql(sql, schema_catalog)
+    if not validation["valid"]:
+        return {"status": "validation_failed", "sql": sql, "errors": validation["errors"], "metric": metric_name}
+    result = conn.execute(validation["validated_sql"]).fetchdf()
+    return {"status": "success", "sql": validation["validated_sql"], "metric": metric_name,
+            "result": result, "plan": plan, "warnings": validation["warnings"]}
+
+
+def is_comparison_question(question: str) -> bool:
+    q = question.lower()
+    has_compare_intent = bool(re.search(r"\b(compare|comparison|increased|decreased|growth|grew|change|difference|higher|lower)\b", q))
+    has_two_periods = bool(re.search(r"\b(between|from)\b", q) and re.search(r"\b(and|to|versus|vs\.?)\b", q))
+    return has_compare_intent and has_two_periods
+
+
+def extract_comparison_request(question: str, tokenizer, llm_model):
+    prompt = f"""Extract a two-period database comparison request.\nUser question: {question}\nAllowed metrics: gross_item_sales, order_value, recorded_payments, delivered_item_sales, product_sales.\nReturn one JSON object with keys metric, period1_start, period1_end, period2_start, period2_end. Use ISO dates YYYY-MM-DD. Use null for any missing or ambiguous field. Infer full month/year date boundaries only when the user clearly names the month/year. For '2017' use 2017-01-01 through 2017-12-31. For 'January 2017' use 2017-01-01 through 2017-01-31. Do not invent periods."""
+    try:
+        details = qwen_json(prompt, tokenizer, llm_model, 180,
+                            "Extract dates and a metric. Return only valid JSON.")
+    except Exception as exc:
+        return {"status": "error", "message": f"Could not interpret the comparison request: {exc}"}
+    fields = ["period1_start", "period1_end", "period2_start", "period2_end"]
+    if not all(details.get(k) for k in fields):
+        return {"status": "missing_dates", "message": "Please include both date ranges, for example: compare sales from January 2017 to January 2018."}
+    try:
+        for key in fields:
+            date.fromisoformat(str(details[key]))
+        if date.fromisoformat(details["period1_start"]) > date.fromisoformat(details["period1_end"]): raise ValueError()
+        if date.fromisoformat(details["period2_start"]) > date.fromisoformat(details["period2_end"]): raise ValueError()
+    except Exception:
+        return {"status": "invalid_dates", "message": "I couldn't validate those date ranges. Please provide dates such as January 2017 and January 2018."}
+    # Never let Qwen silently choose a meaning for generic "sales".
+    # An explicit definition in the user's wording takes precedence.
+    metric = explicit_sales_metric(question)
+    sales_words = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", question.lower()))
+    if metric is None and sales_words:
+        catalog = load_metric_catalog()
+        return {"status": "clarification_required", "details": details,
+                "options": [{"metric_name": n, "label": metric_definition(catalog, n)["description"]} for n in SALES_METRICS]}
+    if metric is None:
+        metric = details.get("metric")
+    if metric not in COMPARISON_EXPRESSIONS:
+        return {"status": "error", "message": "This comparison currently supports sales, order value, delivered sales, product sales, or recorded payments. Please specify one of these metrics."}
+    details["metric"] = metric
+    return {"status": "ready", "details": details}
+
+
+def run_comparison(details: dict, conn):
+    metric = details["metric"]
+    expression, source_table = COMPARISON_EXPRESSIONS[metric]
+    if source_table == "order_payments":
+        join = "JOIN order_payments op ON o.order_id = op.order_id"
+    else:
+        join = "JOIN order_items oi ON o.order_id = oi.order_id"
+    starts_ends = []
+    for prefix in ["period1", "period2"]:
+        start = date.fromisoformat(details[f"{prefix}_start"])
+        end = date.fromisoformat(details[f"{prefix}_end"]) + timedelta(days=1)
+        starts_ends.extend([start.isoformat(), end.isoformat()])
+    query = f"""
+        SELECT
+          SUM(CASE WHEN o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ? THEN {expression} ELSE 0 END) AS period1_value,
+          SUM(CASE WHEN o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ? THEN {expression} ELSE 0 END) AS period2_value
+        FROM orders o
+        {join}
+        WHERE (o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?)
+           OR (o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?)
+    """
+    params = starts_ends + starts_ends
+    row = conn.execute(query, params).fetchone()
+    first, second = float(row[0] or 0), float(row[1] or 0)
+    change = second - first
+    pct = (change / first * 100.0) if first else None
+    labels = [
+        f"{details['period1_start']} to {details['period1_end']}",
+        f"{details['period2_start']} to {details['period2_end']}",
+    ]
+    return {
+        "status": "success", "metric": metric, "labels": labels,
+        "values": [first, second], "absolute_change": change,
+        "percentage_change": pct,
+    }
