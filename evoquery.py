@@ -611,6 +611,16 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             "reason": "Unambiguous unique-customer count intent.",
         }
 
+    # Deterministic business metrics must not depend on a small LLM classifier.
+    if re.search(r"\\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders cancelled|percentage of orders canceled)\\b", q):
+        if metric_definition(metric_catalog, "order_cancellation_rate"):
+            return {"status": "clear", "selected_metric": "order_cancellation_rate",
+                    "reason": "Explicit cancellation-rate intent."}
+    if re.search(r"\\b(recorded payments|total payments|payment transactions|payments received)\\b", q):
+        if metric_definition(metric_catalog, "recorded_payments"):
+            return {"status": "clear", "selected_metric": "recorded_payments",
+                    "reason": "Explicit recorded-payment total intent."}
+
     candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
     ranked = rerank_metrics(question, candidates)
     context = []
@@ -781,6 +791,121 @@ def _build_deterministic_simple_aggregate_sql(question: str, plan: dict):
     )
 
 
+
+def _match_category_filters(question: str, conn):
+    """Resolve exact Olist categories and a small, explicit electronics umbrella."""
+    exact = _match_category_filter(question, conn)
+    if exact:
+        return [exact]
+    q = re.sub(r"[_-]+", " ", question.lower())
+    if re.search(r"\belectronics?\b", q):
+        rows = conn.execute(
+            "SELECT DISTINCT product_category_name_english FROM category_translation"
+        ).fetchall()
+        electronic_terms = (
+            "computer", "audio", "telephony", "tablet", "pc_gamer",
+            "console", "electronics",
+        )
+        return sorted({
+            str(row[0]) for row in rows
+            if row[0] and any(term in str(row[0]).lower() for term in electronic_terms)
+        })
+    return []
+
+
+def _build_deterministic_core_sql(question: str, plan: dict, conn):
+    """Generate SQL from fixed, reviewed templates for common Olist analytics."""
+    metric = plan.get("metric")
+    supported = {
+        "gross_item_sales", "order_value", "recorded_payments",
+        "delivered_item_sales", "order_cancellation_rate",
+        "product_sales", "top_selling_products",
+    }
+    if metric not in supported:
+        return None
+
+    groups = plan.get("group_by", [])
+    category_grouped = any("product_category_name_english" in str(x) for x in groups)
+    product_grouped = any(str(x).startswith("products.product_id") for x in groups)
+    if groups and not (category_grouped or product_grouped):
+        return None
+    category_filters = _match_category_filters(question, conn)
+    has_category_scope = bool(category_filters)
+
+    if metric == "order_cancellation_rate":
+        if groups or has_category_scope:
+            return None
+        return (
+            "SELECT 100.0 * COUNT(DISTINCT CASE WHEN order_status = 'canceled' "
+            "THEN order_id END) / NULLIF(COUNT(DISTINCT order_id), 0) "
+            "AS cancellation_rate_percent FROM orders",
+            [],
+        )
+
+    if metric == "recorded_payments":
+        if category_grouped or product_grouped:
+            return None
+        if has_category_scope:
+            marks = ", ".join(["?"] * len(category_filters))
+            sql = (
+                "SELECT SUM(op.payment_value) AS recorded_payments "
+                "FROM order_payments op WHERE EXISTS ("
+                "SELECT 1 FROM order_items oi "
+                "JOIN products p ON oi.product_id = p.product_id "
+                "JOIN category_translation ct "
+                "ON p.product_category_name = ct.product_category_name "
+                f"WHERE oi.order_id = op.order_id AND ct.product_category_name_english IN ({marks}))"
+            )
+            return sql, category_filters
+        return "SELECT SUM(payment_value) AS recorded_payments FROM order_payments", []
+
+    if metric == "top_selling_products":
+        return (
+            "SELECT p.product_id, COUNT(oi.order_item_id) AS units_sold "
+            "FROM order_items oi JOIN products p ON oi.product_id = p.product_id "
+            "GROUP BY p.product_id ORDER BY units_sold DESC "
+            f"LIMIT {int(plan.get('limit') or 10)}",
+            [],
+        )
+
+    expression = {
+        "gross_item_sales": "SUM(oi.price)",
+        "order_value": "SUM(oi.price + oi.freight_value)",
+        "delivered_item_sales": (
+            "SUM(CASE WHEN o.order_status = 'delivered' THEN oi.price ELSE 0 END)"
+        ),
+        "product_sales": "SUM(oi.price)",
+    }[metric]
+    joins = ["FROM order_items oi"]
+    if metric == "delivered_item_sales":
+        joins.append("JOIN orders o ON oi.order_id = o.order_id")
+    if category_grouped or has_category_scope:
+        joins.extend([
+            "JOIN products p ON oi.product_id = p.product_id",
+            "JOIN category_translation ct "
+            "ON p.product_category_name = ct.product_category_name",
+        ])
+
+    projections = []
+    group_sql = ""
+    if category_grouped:
+        projections.append("ct.product_category_name_english AS product_category")
+        group_sql = " GROUP BY ct.product_category_name_english"
+    if product_grouped:
+        projections.append("p.product_id")
+        joins.extend(["JOIN products p ON oi.product_id = p.product_id"])
+        group_sql = " GROUP BY p.product_id"
+    projections.append(f"{expression} AS total_value")
+    where_sql, params = "", []
+    if has_category_scope:
+        marks = ", ".join(["?"] * len(category_filters))
+        where_sql = f" WHERE ct.product_category_name_english IN ({marks})"
+        params.extend(category_filters)
+    sql = "SELECT " + ", ".join(projections) + " " + " ".join(joins) + where_sql + group_sql
+    if category_grouped:
+        sql += " ORDER BY total_value DESC"
+    return sql, params
+
 def _build_deterministic_seller_order_sql(question: str, plan: dict):
     """Rank sellers by distinct orders; one order can contain multiple items from a seller."""
     if plan.get("metric") != "seller_order_count":
@@ -817,6 +942,10 @@ def execute_question(question: str, metric_name: str, conn, metric_catalog, sche
         deterministic = _build_deterministic_time_series_sql(question, plan, conn)
         if deterministic is not None:
             route = "time_series"
+    if deterministic is None:
+        deterministic = _build_deterministic_core_sql(question, plan, conn)
+        if deterministic is not None:
+            route = "core_metric"
     if deterministic is None:
         deterministic = _build_deterministic_simple_aggregate_sql(question, plan)
         if deterministic is not None:
