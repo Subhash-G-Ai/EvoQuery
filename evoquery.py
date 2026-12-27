@@ -578,6 +578,19 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             "selected_metric": "seller_order_count",
             "reason": "Seller order-ranking intent; count distinct orders per seller.",
         }
+    # Resolve clear unique-customer questions before FAISS top-k retrieval.
+    # Otherwise the correct metric can be absent from the candidate set and Qwen may abstain.
+    unique_customer_intent = bool(re.search(
+        r"\\b(unique|distinct)\\s+customers?\\b|\\b(customers?\\s+who\\s+(?:have\\s+)?placed\\s+orders?)\\b",
+        q,
+    ))
+    if unique_customer_intent and metric_definition(metric_catalog, "unique_customer_count"):
+        return {
+            "status": "clear",
+            "selected_metric": "unique_customer_count",
+            "reason": "Unambiguous unique-customer count intent.",
+        }
+
     candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
     ranked = rerank_metrics(question, candidates)
     context = []
