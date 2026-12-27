@@ -320,6 +320,22 @@
     "filters": []
   },
   {
+    "metric_name": "payment_type_frequency",
+    "description": "Number of payment transaction records for each payment type, ranked from most frequent to least frequent.",
+    "sql_expression": "COUNT(*)",
+    "required_tables": [
+      "order_payments"
+    ],
+    "synonyms": [
+      "most frequently used payment type",
+      "most common payment method",
+      "payment type frequency",
+      "most popular payment type",
+      "payment method used most often"
+    ],
+    "filters": "Group by payment_type; rank descending by transaction count"
+  },
+  {
     "metric_name": "seller_order_count",
     "description": "Number of distinct orders containing at least one item sold by each seller. A seller is counted once per order even when the seller has multiple items in that order.",
     "sql_expression": "COUNT(DISTINCT o.order_id)",
