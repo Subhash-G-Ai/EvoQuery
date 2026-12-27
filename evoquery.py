@@ -558,9 +558,9 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
                      embedding_model, tokenizer, llm_model):
     q = question.lower()
     seller_order_intent = (
-        re.search(r"\\b(sellers?|vendors?)\\b", q)
-        and re.search(r"\\borders?\\b", q)
-        and not re.search(r"\\b(sales|revenue|turnover|earnings)\\b", q)
+        re.search(r"\b(sellers?|vendors?)\b", q)
+        and re.search(r"\borders?\b", q)
+        and not re.search(r"\b(sales|revenue|turnover|earnings)\b", q)
     )
     if seller_order_intent and metric_definition(metric_catalog, "seller_order_count"):
         return {
