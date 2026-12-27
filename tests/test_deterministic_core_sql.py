@@ -28,12 +28,16 @@ class DeterministicCoreSQLTests(unittest.TestCase):
             CREATE TABLE orders (
                 order_id VARCHAR, order_status VARCHAR
             );
+            CREATE TABLE sellers (
+                seller_id VARCHAR, seller_city VARCHAR, seller_state VARCHAR,
+                seller_zip_code_prefix VARCHAR
+            );
             CREATE TABLE order_items (
                 order_id VARCHAR, order_item_id INTEGER, product_id VARCHAR,
-                price DOUBLE, freight_value DOUBLE
+                seller_id VARCHAR, price DOUBLE, freight_value DOUBLE
             );
             CREATE TABLE order_payments (
-                order_id VARCHAR, payment_value DOUBLE
+                order_id VARCHAR, payment_value DOUBLE, payment_type VARCHAR
             );
             CREATE TABLE products (
                 product_id VARCHAR, product_category_name VARCHAR
@@ -44,12 +48,17 @@ class DeterministicCoreSQLTests(unittest.TestCase):
             );
             INSERT INTO orders VALUES
                 ('o1', 'delivered'), ('o2', 'canceled'), ('o3', 'delivered');
+            INSERT INTO sellers VALUES
+                ('s1', 'city_a', 'ST', '10001'),
+                ('s2', 'city_b', 'ST', '10002');
             INSERT INTO order_items VALUES
-                ('o1', 1, 'p1', 100, 10),
-                ('o2', 2, 'p2', 50, 5),
-                ('o3', 3, 'p3', 30, 3);
+                ('o1', 1, 'p1', 's1', 100, 10),
+                ('o2', 2, 'p2', 's1', 50, 5),
+                ('o3', 3, 'p3', 's2', 30, 3);
             INSERT INTO order_payments VALUES
-                ('o1', 110), ('o2', 55), ('o3', 33);
+                ('o1', 110, 'credit_card'),
+                ('o2', 55, 'boleto'),
+                ('o3', 33, 'credit_card');
             INSERT INTO products VALUES
                 ('p1', 'computers_accessories'),
                 ('p2', 'audio'),
@@ -60,7 +69,7 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                 ('bed_bath_table', 'bed_bath_table');
         """)
         rows = []
-        for table in ("orders", "order_items", "order_payments", "products", "category_translation"):
+        for table in ("orders", "order_items", "order_payments", "products", "category_translation", "sellers"):
             for row in cls.conn.execute(f"DESCRIBE {table}").fetchall():
                 rows.append({"table_name": table, "column_name": row[0], "data_type": row[1]})
         cls.schema = pd.DataFrame(rows)
@@ -101,6 +110,47 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         self.assertEqual(len(frame), 3)
         self.assertIn("oi.product_id = p.product_id", sql)
         self.assertIn("p.product_category_name = ct.product_category_name", sql)
+
+    def test_average_order_value_averages_per_order_totals(self):
+        catalog = evoquery.load_metric_catalog()
+        decision = evoquery.understand_query(
+            "What is the average order value?", catalog, None, None, None, None, None
+        )
+        self.assertEqual(decision["selected_metric"], "average_order_value")
+        frame, sql = self.run_plan("What is the average order value?", "average_order_value")
+        self.assertAlmostEqual(frame.iloc[0, 0], 66.0)
+        self.assertIn("GROUP BY oi.order_id", sql)
+
+    def test_payment_type_frequency_routes_and_ranks_transaction_counts(self):
+        catalog = evoquery.load_metric_catalog()
+        decision = evoquery.understand_query(
+            "Which payment type was used most frequently?", catalog, None, None, None, None, None
+        )
+        self.assertEqual(decision["selected_metric"], "payment_type_frequency")
+        frame, sql = self.run_plan(
+            "Which payment type was used most frequently?", "payment_type_frequency"
+        )
+        self.assertEqual(frame.iloc[0]["payment_type"], "credit_card")
+        self.assertEqual(frame.iloc[0]["payment_count"], 2)
+        self.assertIn("GROUP BY payment_type", sql)
+
+    def test_top_sellers_by_revenue_uses_valid_grouping(self):
+        catalog = evoquery.load_metric_catalog()
+        decision = evoquery.understand_query(
+            "Show the top 10 sellers by revenue", catalog, None, None, None, None, None
+        )
+        self.assertEqual(decision["selected_metric"], "sales_per_seller")
+        sql, params = evoquery._build_deterministic_seller_revenue_sql(
+            "Show the top 10 sellers by revenue",
+            {"metric": "sales_per_seller", "limit": 10},
+        )
+        validation = evoquery.validate_sql(sql, self.schema)
+        self.assertTrue(validation["valid"], validation["errors"])
+        frame = self.conn.execute(validation["validated_sql"], params).fetchdf()
+        self.assertEqual(frame.iloc[0]["seller_id"], "s1")
+        self.assertAlmostEqual(frame.iloc[0]["seller_revenue"], 150.0)
+        self.assertIn("GROUP BY s.seller_id, s.seller_city, s.seller_state", sql)
+        self.assertNotIn("seller_zip_code_prefix", sql)
 
     def test_electronics_filter_uses_category_values_and_correct_join(self):
         frame, sql = self.run_plan("Show total order value for electronics", "order_value")
