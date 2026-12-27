@@ -360,6 +360,11 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
         group_by.append("sellers.seller_id")
         additional.extend(["sellers", "order_items", "orders"])
 
+    # Rank products by the number of order-item records.
+    if metric_name == "top_selling_products":
+        group_by.append("products.product_id")
+        additional.append("products")
+
     # Time and category are independent dimensions: a request can group by both.
     if re.search(r"\b(category|categories)\b", q):
         group_by.append("category_translation.product_category_name_english")
@@ -578,6 +583,20 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             "selected_metric": "seller_order_count",
             "reason": "Seller order-ranking intent; count distinct orders per seller.",
         }
+    # Best-selling / most-purchased product questions mean purchase frequency,
+    # not monetary product revenue. Resolve them before semantic retrieval.
+    top_selling_products_intent = bool(
+        re.search(r"\\b(top|best|highest|most)\\b.*\\b(selling|purchased|popular)\\b.*\\bproducts?\\b", q)
+        or re.search(r"\\b(products?)\\b.*\\b(sold most|purchased most|best sellers)\\b", q)
+        or re.search(r"\\b(top|best)\\s+\\d+\\s+selling\\s+products?\\b", q)
+    )
+    if top_selling_products_intent and metric_definition(metric_catalog, "top_selling_products"):
+        return {
+            "status": "clear",
+            "selected_metric": "top_selling_products",
+            "reason": "Best-selling products are ranked by purchase frequency, not revenue.",
+        }
+
     # Resolve clear unique-customer questions before FAISS top-k retrieval.
     # Otherwise the correct metric can be absent from the candidate set and Qwen may abstain.
     unique_customer_intent = bool(re.search(
