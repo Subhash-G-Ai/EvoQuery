@@ -538,7 +538,7 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
     # intended sales metric even when the question does not contain the word
     # "sales" or "revenue" (for example, "value of items sold excluding freight").
     freight_or_item_value_intent = bool(re.search(
-        r"\\b(freight|item prices?|items sold|product sales)\\b", q
+        r"\b(freight|item prices?|items sold|product sales)\b", q
     ))
     if explicit and (sales_intent or freight_or_item_value_intent):
         if metric_definition(metric_catalog, explicit):
