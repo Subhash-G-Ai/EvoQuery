@@ -475,7 +475,18 @@ def validate_sql(query: str, schema_catalog: pd.DataFrame, default_limit: int = 
             elif resolved in cte_columns and name not in cte_columns[resolved]: errors.append(f"Unknown column: {resolved}.{name}")
             elif resolved in known_columns and name not in known_columns[resolved]: errors.append(f"Unknown column: {resolved}.{name}")
         elif name not in all_columns:
-            errors.append(f"Unknown column: {name}")
+            # DuckDB permits SELECT aliases in GROUP BY and ORDER BY.
+            # Treat an unqualified name as valid only when it is projected
+            # by the SELECT scope that contains this reference.
+            owner_select = col.find_ancestor(exp.Select)
+            select_aliases = set()
+            if owner_select is not None:
+                for projection in owner_select.expressions:
+                    alias_name = projection.alias_or_name
+                    if alias_name:
+                        select_aliases.add(str(alias_name).lower())
+            if name not in select_aliases:
+                errors.append(f"Unknown column: {name}")
     if errors:
         return {"valid": False, "errors": list(dict.fromkeys(errors)), "warnings": warnings, "validated_sql": None}
     top_select = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
