@@ -471,7 +471,17 @@ def validate_sql(query: str, schema_catalog: pd.DataFrame, default_limit: int = 
         elif name in known_tables: alias_mapping[alias] = name; alias_mapping[name] = name
         else: errors.append(f"Unknown table: {name}")
     all_columns = set().union(*known_columns.values(), *cte_columns.values()) if known_columns or cte_columns else set()
-    # SQLGlot/DuckDB can expose SELECT aliases (for example, `month`) in GROUP BY\n    # and ORDER BY. Collect projection aliases as a fallback in addition to the\n    # per-SELECT scope check below, so valid aliases are not rejected as schema columns.\n    projection_aliases = {\n        str(projection.alias_or_name).lower()\n        for select in tree.find_all(exp.Select)\n        for projection in select.expressions\n        if projection.alias_or_name\n    }\n    all_columns.update(projection_aliases)\n    for col in tree.find_all(exp.Column):
+    # SQLGlot/DuckDB can expose SELECT aliases (for example, `month`) in GROUP BY
+    # and ORDER BY. Collect projection aliases as a fallback in addition to the
+    # per-SELECT scope check below, so valid aliases are not rejected as schema columns.
+    projection_aliases = {
+        str(projection.alias_or_name).lower()
+        for select in tree.find_all(exp.Select)
+        for projection in select.expressions
+        if projection.alias_or_name
+    }
+    all_columns.update(projection_aliases)
+    for col in tree.find_all(exp.Column):
         name = col.name.lower(); ref = col.table.lower() if col.table else None
         if name == "*": continue
         if ref:
