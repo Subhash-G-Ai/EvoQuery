@@ -611,6 +611,24 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             "reason": "Unambiguous unique-customer count intent.",
         }
 
+    # Explicit seller-revenue ranking must not depend on semantic retrieval.
+    if re.search(r"\b(sellers?|vendors?)\b", q) and re.search(r"\b(sales|revenue|turnover|earnings)\b", q):
+        if metric_definition(metric_catalog, "sales_per_seller"):
+            return {"status": "clear", "selected_metric": "sales_per_seller",
+                    "reason": "Seller revenue ranking; sum item prices per seller."}
+
+    # Average order value is a distinct per-order average, not average item price.
+    if re.search(r"\b(average order value|average order amount|average basket value|mean order value|aov)\b", q):
+        if metric_definition(metric_catalog, "average_order_value"):
+            return {"status": "clear", "selected_metric": "average_order_value",
+                    "reason": "Average the item-plus-freight total for each distinct order."}
+
+    # Most-used payment type means transaction frequency, not payment amount.
+    if re.search(r"\b(payment types?|types? of payment)\b", q) and re.search(r"\b(most|frequent|often|popular|used)\b", q):
+        if metric_definition(metric_catalog, "payment_type_frequency"):
+            return {"status": "clear", "selected_metric": "payment_type_frequency",
+                    "reason": "Count payment records by payment type and rank by frequency."}
+
     # Deterministic business metrics must not depend on a small LLM classifier.
     if re.search(r"\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders cancelled|percentage of orders canceled)\b", q):
         if metric_definition(metric_catalog, "order_cancellation_rate"):
@@ -820,9 +838,32 @@ def _build_deterministic_core_sql(question: str, plan: dict, conn):
         "gross_item_sales", "order_value", "recorded_payments",
         "delivered_item_sales", "order_cancellation_rate",
         "product_sales", "top_selling_products",
+        "average_order_value", "payment_type_frequency",
     }
     if metric not in supported:
         return None
+
+    # Average order value: aggregate line-item price plus freight per order,
+    # then average those order totals. This avoids averaging individual items.
+    if metric == "average_order_value":
+        if plan.get("group_by"):
+            return None
+        return (
+            "SELECT AVG(order_total) AS average_order_value FROM ("
+            "SELECT oi.order_id, SUM(oi.price + oi.freight_value) AS order_total "
+            "FROM order_items oi GROUP BY oi.order_id) order_totals",
+            [],
+        )
+
+    # Payment type popularity is based on transaction-row frequency.
+    if metric == "payment_type_frequency":
+        limit = int(plan.get("limit") or 10)
+        return (
+            "SELECT payment_type, COUNT(*) AS payment_count "
+            "FROM order_payments GROUP BY payment_type "
+            "ORDER BY payment_count DESC LIMIT ?",
+            [limit],
+        )
 
     groups = plan.get("group_by", [])
     category_grouped = any("product_category_name_english" in str(x) for x in groups)
@@ -906,8 +947,27 @@ def _build_deterministic_core_sql(question: str, plan: dict, conn):
         sql += " ORDER BY total_value DESC"
     return sql, params
 
+def _build_deterministic_seller_revenue_sql(question: str, plan: dict):
+    """Rank sellers by item-price revenue without selecting ungrouped seller attributes."""
+    if plan.get("metric") != "sales_per_seller":
+        return None
+    sql = """
+        SELECT
+            s.seller_id,
+            s.seller_city,
+            s.seller_state,
+            SUM(oi.price) AS seller_revenue
+        FROM sellers s
+        JOIN order_items oi ON s.seller_id = oi.seller_id
+        GROUP BY s.seller_id, s.seller_city, s.seller_state
+        ORDER BY seller_revenue DESC
+        LIMIT ?
+    """
+    return sql, [int(plan.get("limit") or 10)]
+
+
 def _build_deterministic_seller_order_sql(question: str, plan: dict):
-    """Rank sellers by distinct orders; one order can contain multiple items from a seller."""
+    """Rank sellers by distinct orders; one order can contain multiple items in that order."""
     if plan.get("metric") != "seller_order_count":
         return None
     limit = plan.get("limit") or 10
@@ -936,8 +996,12 @@ def execute_question(question: str, metric_name: str, conn, metric_catalog, sche
         flush=True,
     )
     schema_context = retrieve_schema_for_plan(plan, schema_catalog)
-    deterministic = _build_deterministic_seller_order_sql(question, plan)
-    route = "seller_order" if deterministic is not None else None
+    deterministic = _build_deterministic_seller_revenue_sql(question, plan)
+    route = "seller_revenue" if deterministic is not None else None
+    if deterministic is None:
+        deterministic = _build_deterministic_seller_order_sql(question, plan)
+        if deterministic is not None:
+            route = "seller_order"
     if deterministic is None:
         deterministic = _build_deterministic_time_series_sql(question, plan, conn)
         if deterministic is not None:
