@@ -1,4 +1,4 @@
-"""Authenticated HTTP API for the EvoQuery NL-to-SQL backend.
+"""Authenticated HTTP and MCP interfaces for the EvoQuery NL-to-SQL backend.
 
 Run with: uvicorn api:app --host 0.0.0.0 --port 8000
 The API is a separate service from Streamlit; both reuse evoquery.py.
@@ -14,7 +14,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
 from evoquery import (
@@ -37,6 +39,7 @@ _backend_lock = threading.RLock()
 _sessions: dict[str, dict[str, Any]] = {}
 _SESSION_TTL_SECONDS = 30 * 60
 _MAX_SESSIONS = 500
+mcp = MCPServer("EvoQuery")
 
 
 class QueryRequest(BaseModel):
@@ -127,7 +130,7 @@ def _get_session(session_id: str | None) -> tuple[str, dict[str, Any]]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize the exact same backend used by Streamlit. Startup fails closed
-    # if the dataset or model cannot be loaded; /health reports that state.
+    # if the dataset or model cannot be loaded.
     app.state.ready = False
     catalog = load_metric_catalog()
     conn, schema, relationships = load_database(DATA_DIR)
@@ -145,17 +148,20 @@ async def lifespan(app: FastAPI):
         "mapping": mapping,
     }
     app.state.ready = True
-    yield
     try:
-        conn.close()
-    except Exception:
-        pass
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 app = FastAPI(
-    title="EvoQuery API",
+    title="EvoQuery API and MCP",
     version="1.0.0",
-    description="Authenticated natural-language analytics API for the Olist dataset.",
+    description="Authenticated natural-language analytics for the Olist dataset.",
     docs_url=None,
     redoc_url=None,
     lifespan=lifespan,
@@ -168,6 +174,20 @@ def require_api_key(x_evoquery_api_key: str | None = Header(default=None)) -> No
         raise HTTPException(status_code=503, detail="API authentication is not configured.")
     if not x_evoquery_api_key or not hmac.compare_digest(x_evoquery_api_key, expected):
         raise HTTPException(status_code=401, detail="Invalid API key.")
+
+
+@app.middleware("http")
+async def protect_mcp_endpoint(request: Request, call_next):
+    # MCP calls use the same secret as REST, sent as a custom header configured
+    # in the private ChatGPT plugin connection. Never accept it in query params.
+    if request.url.path.startswith("/mcp"):
+        expected = os.getenv("EVOQUERY_API_KEY", "")
+        supplied = request.headers.get("X-EvoQuery-API-Key", "")
+        if len(expected) < 24 or not hmac.compare_digest(supplied, expected):
+            return __import__("starlette.responses", fromlist=["JSONResponse"]).JSONResponse(
+                {"detail": "Unauthorized"}, status_code=401
+            )
+    return await call_next(request)
 
 
 @app.get("/health")
@@ -283,3 +303,35 @@ def query(request: QueryRequest) -> dict[str, Any]:
                 "EvoQuery could not process that request. Please try again.",
                 session_id,
             )
+
+
+@mcp.tool()
+def ask_evoquery(question: str, session_id: str | None = None) -> dict[str, Any]:
+    """Ask EvoQuery about Olist sales, orders, customers, products, or sellers.
+
+    Reuse the returned session_id when answering a clarification question.
+    The tool returns query rows and read-only SQL, or comparison values and
+    clarification options when the business metric is ambiguous.
+    """
+    request = QueryRequest(question=question, session_id=session_id)
+    return query(request)
+
+
+# The deployment must set EVOQUERY_ALLOWED_HOSTS to its exact public hostname,
+# e.g. "your-service.example.com,your-service.example.com:*".
+_allowed_hosts = [
+    host.strip()
+    for host in os.getenv(
+        "EVOQUERY_ALLOWED_HOSTS",
+        "localhost,localhost:*,127.0.0.1,127.0.0.1:*",
+    ).split(",")
+    if host.strip()
+]
+_mcp_transport_security = TransportSecuritySettings(allowed_hosts=_allowed_hosts)
+_mcp_asgi = mcp.streamable_http_app(
+    streamable_http_path="/",
+    json_response=True,
+    stateless_http=True,
+    transport_security=_mcp_transport_security,
+)
+app.mount("/mcp", _mcp_asgi)
