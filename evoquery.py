@@ -736,6 +736,31 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
     return sql, params
 
 
+def _build_deterministic_simple_aggregate_sql(question: str, plan: dict):
+    """Build safe, unfiltered overall totals without asking the small LLM to invent filters."""
+    if plan.get("metric") != "gross_item_sales" or plan.get("group_by"):
+        return None
+    q = question.lower().strip()
+    simple_total_intent = bool(re.search(
+        r"\b(total|overall|all)\b.*\b(item\s+sales|sales\s+from\s+items|gross\s+product\s+sales)\b"
+        r"|\b(item\s+sales|gross\s+product\s+sales)\b.*\b(total|overall)\b",
+        q,
+    ))
+    # Do not bypass SQL generation when the user asks for a slice, grouping, or filter.
+    has_scope = bool(re.search(
+        r"\b(by|per|each|where|for|from|during|between|after|before|in\s+\d{4}|"
+        r"seller|vendor|product|category|customer|delivered|cancelled|canceled|"
+        r"electronics?|furniture|beauty|sports?|toys?|books?|fashion)\b",
+        q,
+    ))
+    if not simple_total_intent or has_scope:
+        return None
+    return (
+        "SELECT SUM(oi.price) AS gross_item_sales FROM order_items AS oi",
+        [],
+    )
+
+
 def _build_deterministic_seller_order_sql(question: str, plan: dict):
     """Rank sellers by distinct orders; one order can contain multiple items from a seller."""
     if plan.get("metric") != "seller_order_count":
@@ -763,6 +788,8 @@ def execute_question(question: str, metric_name: str, conn, metric_catalog, sche
     deterministic = _build_deterministic_seller_order_sql(question, plan)
     if deterministic is None:
         deterministic = _build_deterministic_time_series_sql(question, plan, conn)
+    if deterministic is None:
+        deterministic = _build_deterministic_simple_aggregate_sql(question, plan)
     if deterministic:
         sql, sql_params = deterministic
     else:
