@@ -630,15 +630,88 @@ def resolve_metric_choice(answer: str, options: list[dict], tokenizer=None, llm_
     return None
 
 
+def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
+    """Build predictable time-series SQL from the plan, preserving explicit filters."""
+    time_group = next(
+        (item for item in plan.get("group_by", []) if item.startswith("DATE_TRUNC(")),
+        None,
+    )
+    if not time_group:
+        return None
+    unit_match = re.search(r"DATE_TRUNC\('([^']+)'", time_group)
+    if not unit_match:
+        return None
+    unit = unit_match.group(1)
+    if unit not in {"day", "week", "month", "quarter", "year"}:
+        return None
+
+    metric_expression = str(plan.get("metric_expression", "")).strip()
+    if not re.fullmatch(
+        r"(?:SUM|AVG|COUNT)\s*\([A-Za-z_]\w*\.[A-Za-z_]\w*(?:\s*\+\s*[A-Za-z_]\w*\.[A-Za-z_]\w*)?\)",
+        metric_expression,
+        flags=re.IGNORECASE,
+    ):
+        return None
+
+    category_grouped = any(
+        "product_category_name_english" in item for item in plan.get("group_by", [])
+    )
+    category_filter = _match_category_filter(question, conn)
+    projections = []
+    group_by = []
+    if category_grouped:
+        projections.append("ct.product_category_name_english AS category")
+        group_by.append("ct.product_category_name_english")
+    projections.append(f"DATE_TRUNC('{unit}', o.order_purchase_timestamp) AS period")
+    projections.append(f"{metric_expression} AS metric_value")
+
+    joins = [
+        "FROM orders o",
+        "JOIN order_items oi ON o.order_id = oi.order_id",
+    ]
+    where = []
+    params = []
+    if category_grouped or category_filter:
+        joins.extend([
+            "JOIN products p ON oi.product_id = p.product_id",
+            "JOIN category_translation ct ON p.product_category_name = ct.product_category_name",
+        ])
+    if category_filter:
+        where.append("LOWER(TRIM(ct.product_category_name_english)) = LOWER(?)")
+        params.append(category_filter)
+
+    year_match = re.search(r"\b(?:in\s+)?(20\d{2})\b", question.lower())
+    if year_match:
+        year = int(year_match.group(1))
+        where.append("o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?")
+        params.extend([date(year, 1, 1).isoformat(), date(year + 1, 1, 1).isoformat()])
+
+    sql = (
+        "SELECT " + ", ".join(projections) + "\n"
+        + "\n".join(joins)
+        + ("\nWHERE " + " AND ".join(where) if where else "")
+        + "\nGROUP BY " + (", ".join(group_by + [str(len(projections) - 1)]) if category_grouped else str(len(projections) - 1))
+        + "\nORDER BY period"
+    )
+    return sql, params
+
+
 def execute_question(question: str, metric_name: str, conn, metric_catalog, schema_catalog,
                      relationship_catalog, tokenizer, llm_model):
     plan = build_sql_plan(question, metric_name, metric_catalog, schema_catalog, relationship_catalog)
     schema_context = retrieve_schema_for_plan(plan, schema_catalog)
-    sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
+    deterministic = _build_deterministic_time_series_sql(question, plan, conn)
+    if deterministic:
+        sql, sql_params = deterministic
+    else:
+        sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
+        sql_params = []
+        # Small local models sometimes wrap SQL in Markdown or bold function names.
+        sql = re.sub(r"\*\*(SUM|AVG|COUNT|MIN|MAX)\*\*", r"\1", sql, flags=re.IGNORECASE)
     validation = validate_sql(sql, schema_catalog)
     if not validation["valid"]:
         return {"status": "validation_failed", "sql": sql, "errors": validation["errors"], "metric": metric_name}
-    result = conn.execute(validation["validated_sql"]).fetchdf()
+    result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
     return {"status": "success", "sql": validation["validated_sql"], "metric": metric_name,
             "result": result, "plan": plan, "warnings": validation["warnings"]}
 
