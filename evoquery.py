@@ -15,16 +15,17 @@ import faiss
 import numpy as np
 import pandas as pd
 import sqlglot
-import torch
 from sqlglot import exp
 from sentence_transformers import SentenceTransformer
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from huggingface_hub import hf_hub_download
+from llama_cpp import Llama
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("EVOQUERY_DATA_DIR", BASE_DIR / "data"))
 METRIC_CATALOG_PATH = BASE_DIR / "metric_catalog.json"
 EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-LLM_MODEL_NAME = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+LLM_GGUF_REPO = "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF"
+LLM_GGUF_FILE = "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"
 
 CSV_TABLES = {
     "sellers": "olist_sellers_dataset.csv",
@@ -128,7 +129,7 @@ def load_database(data_dir: str | Path = DATA_DIR):
         raise FileNotFoundError(
             "Missing Olist CSV files: " + ", ".join(missing) +
             ". Upload olist_dataset.zip or the nine CSV files to the configured public dataset repository, "
-            "then set EVOQUERY_DATASET_REPO in the Space Variables."
+            "then set EVOQUERY_DATASET_REPO in Streamlit Secrets."
         )
 
     conn = duckdb.connect(database=":memory:")
@@ -176,18 +177,26 @@ def load_database(data_dir: str | Path = DATA_DIR):
 
 
 def load_models():
-    """Load the two models once per Streamlit process."""
+    """Load Sentence-BERT and a compact 4-bit Qwen GGUF model once per process."""
     embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device == "cuda" else torch.float32
-    qwen_tokenizer = AutoTokenizer.from_pretrained(LLM_MODEL_NAME)
-    qwen_model = AutoModelForCausalLM.from_pretrained(
-        LLM_MODEL_NAME,
-        torch_dtype=dtype,
-        device_map="auto",
-        low_cpu_mem_usage=True,
+
+    # Download only the selected quantized model file; Hugging Face caches it
+    # between app reruns/restarts when the host preserves its cache directory.
+    model_path = hf_hub_download(
+        repo_id=LLM_GGUF_REPO,
+        filename=LLM_GGUF_FILE,
     )
-    return embedding_model, qwen_tokenizer, qwen_model
+    qwen_model = Llama(
+        model_path=model_path,
+        n_ctx=4096,
+        n_threads=max(1, min(os.cpu_count() or 2, 4)),
+        n_batch=256,
+        n_gpu_layers=0,
+        verbose=False,
+    )
+    # llama.cpp reads the model's embedded chat template, so no HF tokenizer
+    # object is needed by the rest of the application.
+    return embedding_model, None, qwen_model
 
 
 def build_metric_index(metric_catalog: pd.DataFrame, embedding_model):
@@ -462,15 +471,12 @@ def validate_sql(query: str, schema_catalog: pd.DataFrame, default_limit: int = 
 def generate_sql_with_llm(question: str, sql_plan: dict, schema_context: str, tokenizer, llm_model, max_new_tokens: int = 500):
     system = """You are EvoQuery, a DuckDB SQL generation engine. Generate exactly one read-only SELECT or WITH query. Use ONLY the supplied schema and joins. The SQL plan is authoritative for the metric expression and filters. Define every alias before use. Preserve CASE conditions. Do not invent tables or columns. Include requested GROUP BY columns. Return SQL only, with no Markdown or explanation."""
     user = f"USER QUESTION:\n{question}\n\nAUTHORITATIVE SQL PLAN:\n{json.dumps(sql_plan, default=str)}\n\nDATABASE SCHEMA:\n{schema_context}\n\nGenerate one syntactically valid DuckDB query."
-    inputs = tokenizer.apply_chat_template(
-        [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True,
-    ).to(llm_model.device)
-    input_len = inputs["input_ids"].shape[1]
-    with torch.no_grad():
-        output = llm_model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                                    pad_token_id=tokenizer.eos_token_id)
-    sql = tokenizer.decode(output[0][input_len:], skip_special_tokens=True).strip()
+    response = llm_model.create_chat_completion(
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        max_tokens=max_new_tokens,
+        temperature=0.0,
+    )
+    sql = response["choices"][0]["message"]["content"].strip()
     sql = re.sub(r"^```(?:sql)?\s*", "", sql, flags=re.I)
     sql = re.sub(r"\s*```$", "", sql)
     return sql.strip()
@@ -487,15 +493,12 @@ def _extract_json(text: str) -> dict:
 
 
 def qwen_json(prompt: str, tokenizer, llm_model, max_new_tokens: int = 300, system: str = "Return exactly one valid JSON object and no surrounding text.") -> dict:
-    inputs = tokenizer.apply_chat_template(
-        [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True,
-    ).to(llm_model.device)
-    input_len = inputs["input_ids"].shape[1]
-    with torch.no_grad():
-        output = llm_model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                                    pad_token_id=tokenizer.eos_token_id)
-    text = tokenizer.decode(output[0][input_len:], skip_special_tokens=True).strip()
+    response = llm_model.create_chat_completion(
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        max_tokens=max_new_tokens,
+        temperature=0.0,
+    )
+    text = response["choices"][0]["message"]["content"].strip()
     return _extract_json(text)
 
 
