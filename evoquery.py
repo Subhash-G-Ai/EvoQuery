@@ -590,6 +590,27 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
                 "are not a reliable substitute for failed payments."
             ),
         }
+    # "Top sellers" does not specify what makes a seller top-ranked.
+    # Ask whether to rank by revenue or order volume instead of guessing.
+    seller_ranking_intent = bool(
+        re.search(r"\b(top|highest|best|leading|rank(?:ed|ing)?)\b", q)
+        and re.search(r"\b(sellers?|vendors?)\b", q)
+        and not re.search(r"\b(orders?|sales|revenue|turnover|earnings)\b", q)
+    )
+    if seller_ranking_intent:
+        options = []
+        for name in ("sales_per_seller", "seller_order_count"):
+            definition = metric_definition(metric_catalog, name)
+            if definition:
+                options.append({"metric_name": name, "label": definition["description"]})
+        if len(options) == 2:
+            return {
+                "status": "clarification_required",
+                "reason": "Seller ranking needs a measure.",
+                "clarification_question": "How should I rank the sellers: by total revenue or by number of orders?",
+                "options": options,
+            }
+
     seller_order_intent = (
         re.search(r"\b(sellers?|vendors?)\b", q)
         and re.search(r"\borders?\b", q)
