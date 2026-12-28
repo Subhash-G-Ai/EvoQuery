@@ -774,11 +774,14 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
         where.append("o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?")
         params.extend([date(year, 1, 1).isoformat(), date(year + 1, 1, 1).isoformat()])
 
+    # Group by the time bucket (and category when selected), never by the
+    # aggregate projection. SQL positional references are 1-based.
+    group_positions = ["1", "2"] if category_grouped else ["1"]
     sql = (
         "SELECT " + ", ".join(projections) + "\n"
         + "\n".join(joins)
         + ("\nWHERE " + " AND ".join(where) if where else "")
-        + "\nGROUP BY " + (", ".join(group_by + [str(len(projections) - 1)]) if category_grouped else str(len(projections) - 1))
+        + "\nGROUP BY " + ", ".join(group_positions)
         + "\nORDER BY period"
     )
     return sql, params
