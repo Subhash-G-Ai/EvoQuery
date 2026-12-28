@@ -648,10 +648,18 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
                     "reason": "Count payment records by payment type and rank by frequency."}
 
     # Deterministic business metrics must not depend on a small LLM classifier.
-    if re.search(r"\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders cancelled|percentage of orders canceled)\b", q):
-        if metric_definition(metric_catalog, "order_cancellation_rate"):
-            return {"status": "clear", "selected_metric": "order_cancellation_rate",
-                    "reason": "Explicit cancellation-rate intent."}
+    cancellation_rate_intent = bool(
+        re.search(
+            r"\b(cancellation|canceled|cancelled)\s+(rate|percentage|percent)\b"
+            r"|\b(percentage|percent|share|proportion)\s+of\s+(the\s+)?(canceled|cancelled)\s+orders?\b"
+            r"|\b(percentage|percent|share|proportion)\s+of\s+(all\s+)?orders?\s+(that\s+)?(were\s+)?(canceled|cancelled)\b"
+            r"|\bwhat\s+(is|was)\s+the\s+(percentage|percent|share)\s+of\s+(the\s+)?(canceled|cancelled)\s+orders?\b",
+            q,
+        )
+    )
+    if cancellation_rate_intent and metric_definition(metric_catalog, "order_cancellation_rate"):
+        return {"status": "clear", "selected_metric": "order_cancellation_rate",
+                "reason": "Explicit cancellation-rate intent."}
     if re.search(r"\b(recorded payments|total payments|payment transactions|payments received)\b", q):
         if metric_definition(metric_catalog, "recorded_payments"):
             return {"status": "clear", "selected_metric": "recorded_payments",
