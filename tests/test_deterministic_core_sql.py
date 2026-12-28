@@ -168,15 +168,16 @@ class DeterministicCoreSQLTests(unittest.TestCase):
             "group_by": ["DATE_TRUNC('month', orders.order_purchase_timestamp)"],
         }
         built = evoquery._build_deterministic_time_series_sql(
-            "Show monthly sales in 2018", plan, self.conn
+            "Show monthly electronics sales in 2018", plan, self.conn
         )
         self.assertIsNotNone(built)
         sql, params = built
         validation = evoquery.validate_sql(sql, self.schema)
         self.assertTrue(validation["valid"], validation["errors"])
         frame = self.conn.execute(validation["validated_sql"], params).fetchdf()
-        self.assertEqual(len(frame), 2)
-        self.assertEqual(list(frame["metric_value"]), [150.0, 30.0])
+        self.assertEqual(len(frame), 1)
+        self.assertEqual(list(frame["metric_value"]), [150.0])
+        self.assertIn("IN (?, ?)", sql)
         self.assertIn("GROUP BY 1", sql)
         self.assertNotIn("GROUP BY 2", sql)
 
