@@ -174,6 +174,28 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                     {"sales_per_seller", "seller_order_count"},
                 )
 
+    def test_metric_resolver_covers_common_business_intents(self):
+        catalog = evoquery.load_metric_catalog()
+        cases = {
+            "Show total item sales": ("clear", "gross_item_sales"),
+            "Show delivered sales": ("clear", "delivered_item_sales"),
+            "Show revenue by product category": ("clear", "product_sales"),
+            "Show the top 10 selling products": ("clear", "top_selling_products"),
+            "Show the top sellers by revenue": ("clear", "sales_per_seller"),
+            "Which sellers have the most orders?": ("clear", "seller_order_count"),
+            "What is the average order value?": ("clear", "average_order_value"),
+            "Which payment type is most popular?": ("clear", "payment_type_frequency"),
+            "Show total sales": ("clarification_required", None),
+        }
+        for question, expected in cases.items():
+            with self.subTest(question=question):
+                decision = evoquery.understand_query(
+                    question, catalog, None, None, None, None, None
+                )
+                self.assertEqual(decision["status"], expected[0], decision)
+                if expected[1]:
+                    self.assertEqual(decision["selected_metric"], expected[1])
+
     def test_llm_sql_validation_failure_gets_one_bounded_repair(self):
         catalog = evoquery.load_metric_catalog()
         relationships = pd.DataFrame([
@@ -229,6 +251,7 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         self.assertEqual(order_volume["status"], "success", order_volume)
         self.assertEqual(order_volume["result"].iloc[0]["seller_id"], "s1")
         self.assertEqual(order_volume["result"].iloc[0]["order_count"], 2)
+        self.assertEqual(order_volume["plan"]["group_by"], ["sellers.seller_id"])
 
     def test_resolver_handles_common_seller_question_paraphrases(self):
         catalog = evoquery.load_metric_catalog()
