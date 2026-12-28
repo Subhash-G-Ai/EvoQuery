@@ -744,7 +744,9 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
     category_grouped = any(
         "product_category_name_english" in item for item in plan.get("group_by", [])
     )
-    category_filter = _match_category_filter(question, conn)
+    # Reuse the shared category resolver so umbrella terms such as
+    # "electronics" include all matching Olist categories, not just exact labels.
+    category_filters = _match_category_filters(question, conn)
     projections = []
     group_by = []
     if category_grouped:
@@ -759,14 +761,15 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
     ]
     where = []
     params = []
-    if category_grouped or category_filter:
+    if category_grouped or category_filters:
         joins.extend([
             "JOIN products p ON oi.product_id = p.product_id",
             "JOIN category_translation ct ON p.product_category_name = ct.product_category_name",
         ])
-    if category_filter:
-        where.append("LOWER(TRIM(ct.product_category_name_english)) = LOWER(?)")
-        params.append(category_filter)
+    if category_filters:
+        marks = ", ".join(["?"] * len(category_filters))
+        where.append(f"LOWER(TRIM(ct.product_category_name_english)) IN ({marks})")
+        params.extend(category_filters)
 
     year_match = re.search(r"\b(?:in\s+)?(20\d{2})\b", question.lower())
     if year_match:
