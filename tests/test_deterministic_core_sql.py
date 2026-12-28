@@ -85,6 +85,16 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         self.assertTrue(validation["valid"], validation["errors"])
         return self.conn.execute(validation["validated_sql"], params).fetchdf(), sql
 
+    def test_failed_payment_status_is_reported_as_unavailable(self):
+        decision = evoquery.understand_query(
+            "give me the percentage of payments that are failed",
+            pd.DataFrame(columns=["metric_name", "description", "sql_expression"]),
+            None, None, None, None, None,
+        )
+        self.assertEqual(decision["status"], "unsupported")
+        self.assertIn("does not record whether a payment succeeded or failed", decision["reason"])
+        self.assertIn("not a reliable substitute", decision["reason"])
+
     def test_order_value_has_no_invented_seller_filter(self):
         frame, sql = self.run_plan("What is the total order value including freight?", "order_value")
         self.assertAlmostEqual(frame.iloc[0, 0], 198.0)
