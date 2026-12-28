@@ -1,6 +1,7 @@
 import sys
 import types
 import unittest
+from unittest import mock
 
 # Keep model/runtime dependencies out of unit tests; these tests exercise SQL logic only.
 faiss = types.ModuleType("faiss")
@@ -47,6 +48,7 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                 product_category_name VARCHAR,
                 product_category_name_english VARCHAR
             );
+            CREATE TABLE order_reviews (review_id VARCHAR, order_id VARCHAR, review_score INTEGER);
             INSERT INTO orders VALUES
                 ('o1', 'delivered', TIMESTAMP '2018-01-15 10:00:00'),
                 ('o2', 'canceled', TIMESTAMP '2018-01-20 10:00:00'),
@@ -70,9 +72,11 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                 ('computers_accessories', 'computers_accessories'),
                 ('audio', 'audio'),
                 ('bed_bath_table', 'bed_bath_table');
+            INSERT INTO order_reviews VALUES
+                ('r1', 'o1', 5), ('r2', 'o2', 3), ('r3', 'o3', 4);
         """)
         rows = []
-        for table in ("orders", "order_items", "order_payments", "products", "category_translation", "sellers"):
+        for table in ("orders", "order_items", "order_payments", "products", "category_translation", "sellers", "order_reviews"):
             for row in cls.conn.execute(f"DESCRIBE {table}").fetchall():
                 rows.append({"table_name": table, "column_name": row[0], "data_type": row[1]})
         cls.schema = pd.DataFrame(rows)
@@ -169,6 +173,33 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                     {option["metric_name"] for option in decision["options"]},
                     {"sales_per_seller", "seller_order_count"},
                 )
+
+    def test_llm_sql_validation_failure_gets_one_bounded_repair(self):
+        catalog = evoquery.load_metric_catalog()
+        relationships = pd.DataFrame([
+            {
+                "child_table": child,
+                "child_column": f"{child}.{child_col}",
+                "parent_table": parent,
+                "parent_column": f"{parent}.{parent_col}",
+                "join_condition": f"{child}.{child_col} = {parent}.{parent_col}",
+            }
+            for child, child_col, parent, parent_col in evoquery.RELATIONSHIPS
+        ])
+        with mock.patch.object(
+            evoquery, "generate_sql_with_llm",
+            return_value="SELECT missing_column FROM order_reviews",
+        ), mock.patch.object(
+            evoquery, "repair_sql_with_llm",
+            return_value="SELECT COUNT(*) AS review_count FROM order_reviews",
+        ) as repair:
+            result = evoquery.execute_question(
+                "How many reviews are there?", "review_count",
+                self.conn, catalog, self.schema, relationships, None, object(),
+            )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(int(result["result"].iloc[0]["review_count"]), 3)
+        repair.assert_called_once()
 
     def test_execute_question_runs_seller_queries_end_to_end_without_llm(self):
         catalog = evoquery.load_metric_catalog()
