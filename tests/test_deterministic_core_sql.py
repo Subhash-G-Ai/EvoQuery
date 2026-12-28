@@ -174,6 +174,15 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                     {"sales_per_seller", "seller_order_count"},
                 )
 
+    def test_unknown_question_without_embedding_returns_controlled_message(self):
+        catalog = evoquery.load_metric_catalog()
+        decision = evoquery.understand_query(
+            "Tell me something unrelated to the available analytics",
+            catalog, None, None, None, None, None,
+        )
+        self.assertEqual(decision["status"], "insufficient_information")
+        self.assertIn("retrieval model", decision["reason"])
+
     def test_metric_resolver_covers_common_business_intents(self):
         catalog = evoquery.load_metric_catalog()
         cases = {
