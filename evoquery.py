@@ -388,6 +388,9 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
                 if table not in required: additional.append(table)
                 break
 
+    # Multiple planning rules can request the same dimension (for example, seller ranking).
+    group_by = list(dict.fromkeys(group_by))
+
     expression_columns = re.findall(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b", expression)
     expression_tables = list(dict.fromkeys(TABLE_ALIASES.get(alias, alias) for alias, _ in expression_columns))
     selected_candidates = list(dict.fromkeys(required + additional + expression_tables))
@@ -530,6 +533,34 @@ def generate_sql_with_llm(question: str, sql_plan: dict, schema_context: str, to
     return sql.strip()
 
 
+def repair_sql_with_llm(question: str, sql_plan: dict, schema_context: str,
+                         broken_sql: str, failure: str, tokenizer, llm_model,
+                         max_new_tokens: int = 500):
+    """Make one bounded repair attempt using validator or DuckDB feedback."""
+    system = (
+        "You are EvoQuery's SQL repair engine. Return exactly one read-only DuckDB "
+        "SELECT or WITH query. Fix only the reported SQL problem. Use only the "
+        "authoritative plan and supplied schema. Do not invent tables or columns. "
+        "Do not add statements, comments, Markdown, or explanations."
+    )
+    user = (
+        f"USER QUESTION:\n{question}\n\nAUTHORITATIVE PLAN:\n"
+        f"{json.dumps(sql_plan, default=str)}\n\nSCHEMA:\n{schema_context}"
+        f"\n\nFAILED SQL:\n{broken_sql}\n\nVALIDATOR / EXECUTION ERROR:\n{failure}"
+        "\n\nReturn the corrected SQL only."
+    )
+    with _LLM_GENERATION_LOCK:
+        response = llm_model.create_chat_completion(
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+        )
+    sql = response["choices"][0]["message"]["content"].strip()
+    sql = re.sub(r"^\x60{3}(?:sql)?\s*", "", sql, flags=re.I)
+    sql = re.sub(r"\s*\x60{3}$", "", sql)
+    return sql.strip()
+
+
 def _extract_json(text: str) -> dict:
     # Prefer a fenced or plain JSON object; tolerate harmless text around it.
     start, end = text.find("{"), text.rfind("}")
@@ -572,6 +603,45 @@ def explicit_sales_metric(question: str):
 def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_mapping,
                      embedding_model, tokenizer, llm_model):
     q = question.lower()
+
+    # Olist records payment amounts and methods, but has no payment outcome/status
+    # field. Never infer failed payments from canceled orders.
+    failed_payment_intent = bool(re.search(
+        r"\b(failed|failure|unsuccessful|declined|rejected)\b.{0,35}\b(payments?|transactions?)\b"
+        r"|\b(payments?|transactions?)\b.{0,35}\b(failed|failure|unsuccessful|declined|rejected)\b",
+        q,
+    ))
+    if failed_payment_intent:
+        return {
+            "status": "unsupported",
+            "reason": (
+                "I can't calculate the percentage of failed payments from this dataset. "
+                "The Olist payment table contains payment amount and payment type, but "
+                "does not record whether a payment succeeded or failed. Canceled orders "
+                "are not a reliable substitute for failed payments."
+            ),
+        }
+    # "Top sellers" does not specify what makes a seller top-ranked.
+    # Ask whether to rank by revenue or order volume instead of guessing.
+    seller_ranking_intent = bool(
+        re.search(r"\b(top|highest|best|leading|rank(?:ed|ing)?)\b", q)
+        and re.search(r"\b(sellers?|vendors?)\b", q)
+        and not re.search(r"\b(orders?|sales|revenue|turnover|earnings)\b", q)
+    )
+    if seller_ranking_intent:
+        options = []
+        for name in ("sales_per_seller", "seller_order_count"):
+            definition = metric_definition(metric_catalog, name)
+            if definition:
+                options.append({"metric_name": name, "label": definition["description"]})
+        if len(options) == 2:
+            return {
+                "status": "clarification_required",
+                "reason": "Seller ranking needs a measure.",
+                "clarification_question": "How should I rank the sellers: by total revenue or by number of orders?",
+                "options": options,
+            }
+
     seller_order_intent = (
         re.search(r"\b(sellers?|vendors?)\b", q)
         and re.search(r"\borders?\b", q)
@@ -630,23 +700,22 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
                     "reason": "Count payment records by payment type and rank by frequency."}
 
     # Deterministic business metrics must not depend on a small LLM classifier.
-    if re.search(r"\b(cancellation rate|cancellation percentage|cancel rate|percentage of orders cancelled|percentage of orders canceled)\b", q):
-        if metric_definition(metric_catalog, "order_cancellation_rate"):
-            return {"status": "clear", "selected_metric": "order_cancellation_rate",
-                    "reason": "Explicit cancellation-rate intent."}
+    cancellation_rate_intent = bool(
+        re.search(
+            r"\b(cancellation|canceled|cancelled)\s+(rate|percentage|percent)\b"
+            r"|\b(percentage|percent|share|proportion)\s+of\s+(the\s+)?(canceled|cancelled)\s+orders?\b"
+            r"|\b(percentage|percent|share|proportion)\s+of\s+(all\s+)?orders?\s+(that\s+)?(were\s+)?(canceled|cancelled)\b"
+            r"|\bwhat\s+(is|was)\s+the\s+(percentage|percent|share)\s+of\s+(the\s+)?(canceled|cancelled)\s+orders?\b",
+            q,
+        )
+    )
+    if cancellation_rate_intent and metric_definition(metric_catalog, "order_cancellation_rate"):
+        return {"status": "clear", "selected_metric": "order_cancellation_rate",
+                "reason": "Explicit cancellation-rate intent."}
     if re.search(r"\b(recorded payments|total payments|payment transactions|payments received)\b", q):
         if metric_definition(metric_catalog, "recorded_payments"):
             return {"status": "clear", "selected_metric": "recorded_payments",
                     "reason": "Explicit recorded-payment total intent."}
-
-    candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
-    ranked = rerank_metrics(question, candidates)
-    context = []
-    for row in ranked.itertuples():
-        definition = metric_definition(metric_catalog, row.metric_name)
-        if definition: context.append(definition | {"similarity_score": float(row.similarity_score), "rerank_score": float(row.rerank_score)})
-    if not context:
-        return {"status": "insufficient_information", "reason": "No metric candidates were retrieved."}
 
     q = question.lower()
     sales_intent = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", q))
@@ -679,10 +748,48 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
                 "reason": "Unambiguous order-count intent.",
             }
 
+    if index is None or embedding_model is None or not metric_mapping:
+        return {
+            "status": "insufficient_information",
+            "reason": "I need the metric retrieval model to interpret this question. Please try again after EvoQuery finishes initializing.",
+        }
+    try:
+        candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
+    except Exception as exc:
+        print(f"[EvoQuery intent] metric retrieval failed: {type(exc).__name__}: {exc}", flush=True)
+        return {
+            "status": "insufficient_information",
+            "reason": "Metric retrieval is temporarily unavailable. Please try again in a moment.",
+        }
+    ranked = rerank_metrics(question, candidates)
+    # Compact retrieval trace for locating failures in the deployed pipeline.
+    try:
+        retrieval_trace = [
+            {"metric": str(row.metric_name), "similarity": round(float(row.similarity_score), 4),
+             "rerank": round(float(row.rerank_score), 4)}
+            for row in ranked.itertuples()
+        ]
+        print("[EvoQuery intent] retrieval candidates=" + json.dumps(retrieval_trace), flush=True)
+    except Exception:
+        pass
+    context = []
+    for row in ranked.itertuples():
+        definition = metric_definition(metric_catalog, row.metric_name)
+        if definition: context.append(definition | {"similarity_score": float(row.similarity_score), "rerank_score": float(row.rerank_score)})
+    if not context:
+        return {"status": "insufficient_information", "reason": "No metric candidates were retrieved."}
+
+
+
     prompt = f"""Evaluate the user's business question using only these candidate metrics.\nQuestion: {question}\nCandidates: {json.dumps(context)}\nReturn JSON with keys status, selected_metric, reason, clarification_question, options. status must be clear, clarification_required, or insufficient_information. For clear, selected_metric must exactly match one candidate. For clarification_required, provide at least two candidate options with metric_name and label. Do not invent metrics."""
     try:
         decision = qwen_json(prompt, tokenizer, llm_model, 300,
                              "You are a careful business-intent classifier. Return JSON only.")
+        print("[EvoQuery intent] LLM decision=" + json.dumps({
+            "status": decision.get("status"),
+            "selected_metric": decision.get("selected_metric"),
+            "reason": decision.get("reason"),
+        }, ensure_ascii=False), flush=True)
         allowed = {x["metric_name"] for x in context}
         if decision.get("status") == "clear" and decision.get("selected_metric") in allowed:
             return decision
@@ -691,8 +798,8 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             if len(opts) >= 2:
                 decision["options"] = opts
                 return decision
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[EvoQuery intent] LLM classification failed: {type(exc).__name__}: {exc}", flush=True)
     return {"status": "insufficient_information", "reason": "I could not confidently map the question to one metric. Please rephrase it or specify the metric."}
 
 
@@ -744,7 +851,9 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
     category_grouped = any(
         "product_category_name_english" in item for item in plan.get("group_by", [])
     )
-    category_filter = _match_category_filter(question, conn)
+    # Reuse the shared category resolver so umbrella terms such as
+    # "electronics" include all matching Olist categories, not just exact labels.
+    category_filters = _match_category_filters(question, conn)
     projections = []
     group_by = []
     if category_grouped:
@@ -759,14 +868,15 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
     ]
     where = []
     params = []
-    if category_grouped or category_filter:
+    if category_grouped or category_filters:
         joins.extend([
             "JOIN products p ON oi.product_id = p.product_id",
             "JOIN category_translation ct ON p.product_category_name = ct.product_category_name",
         ])
-    if category_filter:
-        where.append("LOWER(TRIM(ct.product_category_name_english)) = LOWER(?)")
-        params.append(category_filter)
+    if category_filters:
+        marks = ", ".join(["?"] * len(category_filters))
+        where.append(f"LOWER(TRIM(ct.product_category_name_english)) IN ({marks})")
+        params.extend(category_filters)
 
     year_match = re.search(r"\b(?:in\s+)?(20\d{2})\b", question.lower())
     if year_match:
@@ -774,11 +884,14 @@ def _build_deterministic_time_series_sql(question: str, plan: dict, conn):
         where.append("o.order_purchase_timestamp >= ? AND o.order_purchase_timestamp < ?")
         params.extend([date(year, 1, 1).isoformat(), date(year + 1, 1, 1).isoformat()])
 
+    # Group by the time bucket (and category when selected), never by the
+    # aggregate projection. SQL positional references are 1-based.
+    group_positions = ["1", "2"] if category_grouped else ["1"]
     sql = (
         "SELECT " + ", ".join(projections) + "\n"
         + "\n".join(joins)
         + ("\nWHERE " + " AND ".join(where) if where else "")
-        + "\nGROUP BY " + (", ".join(group_by + [str(len(projections) - 1)]) if category_grouped else str(len(projections) - 1))
+        + "\nGROUP BY " + ", ".join(group_positions)
         + "\nORDER BY period"
     )
     return sql, params
@@ -1014,22 +1127,77 @@ def execute_question(question: str, metric_name: str, conn, metric_catalog, sche
         deterministic = _build_deterministic_simple_aggregate_sql(question, plan)
         if deterministic is not None:
             route = "simple_aggregate"
-    if deterministic:
+
+    used_llm = deterministic is None
+    repair_attempted = False
+    if deterministic is not None:
         sql, sql_params = deterministic
         print(f"[EvoQuery SQL debug] deterministic route={route}; sql={sql!r}", flush=True)
     else:
         print("[EvoQuery SQL debug] no deterministic route matched; calling Qwen SQL generator", flush=True)
         sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
         sql_params = []
-        # Small local models sometimes wrap SQL in Markdown or bold function names.
         sql = re.sub(r"\*\*(SUM|AVG|COUNT|MIN|MAX)\*\*", r"\1", sql, flags=re.IGNORECASE)
+
     validation = validate_sql(sql, schema_catalog)
+    if not validation["valid"] and used_llm and llm_model is not None:
+        repair_attempted = True
+        print("[EvoQuery SQL debug] validation failed; attempting one bounded SQL repair", flush=True)
+        try:
+            repaired_sql = repair_sql_with_llm(
+                question, plan, schema_context, sql,
+                "; ".join(validation["errors"]), tokenizer, llm_model,
+            )
+            validation = validate_sql(repaired_sql, schema_catalog)
+            sql = repaired_sql
+        except Exception as exc:
+            return {
+                "status": "validation_failed", "sql": sql,
+                "errors": validation["errors"] + [
+                    f"One SQL repair attempt failed: {type(exc).__name__}: {exc}"
+                ], "metric": metric_name,
+            }
+
     if not validation["valid"]:
-        return {"status": "validation_failed", "sql": sql, "errors": validation["errors"], "metric": metric_name}
-    result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
+        return {"status": "validation_failed", "sql": sql,
+                "errors": validation["errors"], "metric": metric_name}
+
+    try:
+        result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
+    except Exception as exc:
+        if not used_llm or llm_model is None or repair_attempted:
+            return {
+                "status": "execution_failed", "sql": validation["validated_sql"],
+                "errors": [f"DuckDB execution failed: {type(exc).__name__}: {exc}"],
+                "metric": metric_name,
+            }
+        repair_attempted = True
+        print("[EvoQuery SQL debug] execution failed; attempting one bounded SQL repair", flush=True)
+        try:
+            repaired_sql = repair_sql_with_llm(
+                question, plan, schema_context, validation["validated_sql"],
+                f"DuckDB execution error: {type(exc).__name__}: {exc}",
+                tokenizer, llm_model,
+            )
+            repaired_validation = validate_sql(repaired_sql, schema_catalog)
+            if not repaired_validation["valid"]:
+                return {
+                    "status": "validation_failed", "sql": repaired_sql,
+                    "errors": repaired_validation["errors"], "metric": metric_name,
+                }
+            validation = repaired_validation
+            result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
+        except Exception as repair_exc:
+            return {
+                "status": "execution_failed", "sql": repaired_sql if "repaired_sql" in locals() else sql,
+                "errors": [
+                    f"Initial DuckDB execution failed: {type(exc).__name__}: {exc}",
+                    f"One SQL repair attempt failed: {type(repair_exc).__name__}: {repair_exc}",
+                ], "metric": metric_name,
+            }
+
     return {"status": "success", "sql": validation["validated_sql"], "metric": metric_name,
             "result": result, "plan": plan, "warnings": validation["warnings"]}
-
 
 def is_comparison_question(question: str) -> bool:
     q = question.lower()
