@@ -156,6 +156,20 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         self.assertEqual(frame.iloc[0]["payment_count"], 2)
         self.assertIn("GROUP BY payment_type", sql)
 
+    def test_ambiguous_top_sellers_requests_ranking_measure(self):
+        catalog = evoquery.load_metric_catalog()
+        for question in ("give me the top 5 sellers", "Show the best sellers"):
+            with self.subTest(question=question):
+                decision = evoquery.understand_query(
+                    question, catalog, None, None, None, None, None
+                )
+                self.assertEqual(decision["status"], "clarification_required")
+                self.assertIn("revenue or by number of orders", decision["clarification_question"])
+                self.assertEqual(
+                    {option["metric_name"] for option in decision["options"]},
+                    {"sales_per_seller", "seller_order_count"},
+                )
+
     def test_top_sellers_by_revenue_uses_valid_grouping(self):
         catalog = evoquery.load_metric_catalog()
         decision = evoquery.understand_query(
