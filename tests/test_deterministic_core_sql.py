@@ -26,7 +26,8 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         cls.conn = duckdb.connect(":memory:")
         cls.conn.execute("""
             CREATE TABLE orders (
-                order_id VARCHAR, order_status VARCHAR
+                order_id VARCHAR, order_status VARCHAR,
+                order_purchase_timestamp TIMESTAMP
             );
             CREATE TABLE sellers (
                 seller_id VARCHAR, seller_city VARCHAR, seller_state VARCHAR,
@@ -47,7 +48,9 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                 product_category_name_english VARCHAR
             );
             INSERT INTO orders VALUES
-                ('o1', 'delivered'), ('o2', 'canceled'), ('o3', 'delivered');
+                ('o1', 'delivered', TIMESTAMP '2018-01-15 10:00:00'),
+                ('o2', 'canceled', TIMESTAMP '2018-01-20 10:00:00'),
+                ('o3', 'delivered', TIMESTAMP '2018-02-10 10:00:00');
             INSERT INTO sellers VALUES
                 ('s1', 'city_a', 'ST', '10001'),
                 ('s2', 'city_b', 'ST', '10002');
@@ -157,6 +160,45 @@ class DeterministicCoreSQLTests(unittest.TestCase):
         self.assertAlmostEqual(frame.iloc[0, 0], 165.0)
         self.assertIn("category_translation", sql)
         self.assertNotIn("product_category_name = 'Electronics'", sql)
+
+    def test_monthly_time_series_groups_by_period_not_aggregate(self):
+        plan = {
+            "metric": "gross_item_sales",
+            "metric_expression": "SUM(oi.price)",
+            "group_by": ["DATE_TRUNC('month', orders.order_purchase_timestamp)"],
+        }
+        built = evoquery._build_deterministic_time_series_sql(
+            "Show monthly sales in 2018", plan, self.conn
+        )
+        self.assertIsNotNone(built)
+        sql, params = built
+        validation = evoquery.validate_sql(sql, self.schema)
+        self.assertTrue(validation["valid"], validation["errors"])
+        frame = self.conn.execute(validation["validated_sql"], params).fetchdf()
+        self.assertEqual(len(frame), 2)
+        self.assertEqual(list(frame["metric_value"]), [150.0, 30.0])
+        self.assertIn("GROUP BY 1", sql)
+        self.assertNotIn("GROUP BY 2", sql)
+
+    def test_category_month_time_series_groups_by_both_dimensions(self):
+        plan = {
+            "metric": "product_sales",
+            "metric_expression": "SUM(oi.price)",
+            "group_by": [
+                "category_translation.product_category_name_english",
+                "DATE_TRUNC('month', orders.order_purchase_timestamp)",
+            ],
+        }
+        built = evoquery._build_deterministic_time_series_sql(
+            "Show monthly sales by category in 2018", plan, self.conn
+        )
+        self.assertIsNotNone(built)
+        sql, params = built
+        validation = evoquery.validate_sql(sql, self.schema)
+        self.assertTrue(validation["valid"], validation["errors"])
+        frame = self.conn.execute(validation["validated_sql"], params).fetchdf()
+        self.assertEqual(len(frame), 3)
+        self.assertIn("GROUP BY 1, 2", sql)
 
 
 if __name__ == "__main__":
