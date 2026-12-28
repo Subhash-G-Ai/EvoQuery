@@ -576,8 +576,8 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
     # Olist records payment amounts and methods, but has no payment outcome/status
     # field. Never infer failed payments from canceled orders.
     failed_payment_intent = bool(re.search(
-        r"\\b(failed|failure|unsuccessful|declined|rejected)\\b.{0,35}\\b(payments?|transactions?)\\b"
-        r"|\\b(payments?|transactions?)\\b.{0,35}\\b(failed|failure|unsuccessful|declined|rejected)\\b",
+        r"\b(failed|failure|unsuccessful|declined|rejected)\b.{0,35}\b(payments?|transactions?)\b"
+        r"|\b(payments?|transactions?)\b.{0,35}\b(failed|failure|unsuccessful|declined|rejected)\b",
         q,
     ))
     if failed_payment_intent:
@@ -688,6 +688,16 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
 
     candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
     ranked = rerank_metrics(question, candidates)
+    # Compact retrieval trace for locating failures in the deployed pipeline.
+    try:
+        retrieval_trace = [
+            {"metric": str(row.metric_name), "similarity": round(float(row.similarity_score), 4),
+             "rerank": round(float(row.rerank_score), 4)}
+            for row in ranked.itertuples()
+        ]
+        print("[EvoQuery intent] retrieval candidates=" + json.dumps(retrieval_trace), flush=True)
+    except Exception:
+        pass
     context = []
     for row in ranked.itertuples():
         definition = metric_definition(metric_catalog, row.metric_name)
@@ -730,6 +740,11 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
     try:
         decision = qwen_json(prompt, tokenizer, llm_model, 300,
                              "You are a careful business-intent classifier. Return JSON only.")
+        print("[EvoQuery intent] LLM decision=" + json.dumps({
+            "status": decision.get("status"),
+            "selected_metric": decision.get("selected_metric"),
+            "reason": decision.get("reason"),
+        }, ensure_ascii=False), flush=True)
         allowed = {x["metric_name"] for x in context}
         if decision.get("status") == "clear" and decision.get("selected_metric") in allowed:
             return decision
@@ -738,8 +753,8 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             if len(opts) >= 2:
                 decision["options"] = opts
                 return decision
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[EvoQuery intent] LLM classification failed: {type(exc).__name__}: {exc}", flush=True)
     return {"status": "insufficient_information", "reason": "I could not confidently map the question to one metric. Please rephrase it or specify the metric."}
 
 
