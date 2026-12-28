@@ -170,6 +170,56 @@ class DeterministicCoreSQLTests(unittest.TestCase):
                     {"sales_per_seller", "seller_order_count"},
                 )
 
+    def test_execute_question_runs_seller_queries_end_to_end_without_llm(self):
+        catalog = evoquery.load_metric_catalog()
+        relationships = pd.DataFrame([
+            {
+                "child_table": child,
+                "child_column": f"{child}.{child_col}",
+                "parent_table": parent,
+                "parent_column": f"{parent}.{parent_col}",
+                "join_condition": f"{child}.{child_col} = {parent}.{parent_col}",
+            }
+            for child, child_col, parent, parent_col in evoquery.RELATIONSHIPS
+        ])
+
+        revenue = evoquery.execute_question(
+            "Show the top 5 sellers by revenue", "sales_per_seller",
+            self.conn, catalog, self.schema, relationships, None, None,
+        )
+        self.assertEqual(revenue["status"], "success", revenue)
+        self.assertEqual(revenue["result"].iloc[0]["seller_id"], "s1")
+        self.assertAlmostEqual(revenue["result"].iloc[0]["seller_revenue"], 150.0)
+
+        order_volume = evoquery.execute_question(
+            "Show the top 5 sellers by number of orders", "seller_order_count",
+            self.conn, catalog, self.schema, relationships, None, None,
+        )
+        self.assertEqual(order_volume["status"], "success", order_volume)
+        self.assertEqual(order_volume["result"].iloc[0]["seller_id"], "s1")
+        self.assertEqual(order_volume["result"].iloc[0]["order_count"], 2)
+
+    def test_resolver_handles_common_seller_question_paraphrases(self):
+        catalog = evoquery.load_metric_catalog()
+        questions = [
+            "Who are the highest revenue sellers?",
+            "Rank vendors by sales",
+            "Which sellers processed the most orders?",
+            "Show vendors with the highest order volume",
+        ]
+        for question in questions:
+            with self.subTest(question=question):
+                decision = evoquery.understand_query(
+                    question, catalog, None, None, None, None, None
+                )
+                self.assertEqual(decision["status"], "clear", decision)
+                expected = (
+                    "seller_order_count"
+                    if "order" in question.lower() or "volume" in question.lower()
+                    else "sales_per_seller"
+                )
+                self.assertEqual(decision["selected_metric"], expected)
+
     def test_top_sellers_by_revenue_uses_valid_grouping(self):
         catalog = evoquery.load_metric_catalog()
         decision = evoquery.understand_query(
