@@ -530,6 +530,34 @@ def generate_sql_with_llm(question: str, sql_plan: dict, schema_context: str, to
     return sql.strip()
 
 
+def repair_sql_with_llm(question: str, sql_plan: dict, schema_context: str,
+                         broken_sql: str, failure: str, tokenizer, llm_model,
+                         max_new_tokens: int = 500):
+    """Make one bounded repair attempt using validator or DuckDB feedback."""
+    system = (
+        "You are EvoQuery's SQL repair engine. Return exactly one read-only DuckDB "
+        "SELECT or WITH query. Fix only the reported SQL problem. Use only the "
+        "authoritative plan and supplied schema. Do not invent tables or columns. "
+        "Do not add statements, comments, Markdown, or explanations."
+    )
+    user = (
+        f"USER QUESTION:\n{question}\n\nAUTHORITATIVE PLAN:\n"
+        f"{json.dumps(sql_plan, default=str)}\n\nSCHEMA:\n{schema_context}"
+        f"\n\nFAILED SQL:\n{broken_sql}\n\nVALIDATOR / EXECUTION ERROR:\n{failure}"
+        "\n\nReturn the corrected SQL only."
+    )
+    with _LLM_GENERATION_LOCK:
+        response = llm_model.create_chat_completion(
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            max_tokens=max_new_tokens,
+            temperature=0.0,
+        )
+    sql = response["choices"][0]["message"]["content"].strip()
+    sql = re.sub(r"^\x60{3}(?:sql)?\s*", "", sql, flags=re.I)
+    sql = re.sub(r"\s*\x60{3}$", "", sql)
+    return sql.strip()
+
+
 def _extract_json(text: str) -> dict:
     # Prefer a fenced or plain JSON object; tolerate harmless text around it.
     start, end = text.find("{"), text.rfind("}")
@@ -1082,22 +1110,77 @@ def execute_question(question: str, metric_name: str, conn, metric_catalog, sche
         deterministic = _build_deterministic_simple_aggregate_sql(question, plan)
         if deterministic is not None:
             route = "simple_aggregate"
-    if deterministic:
+
+    used_llm = deterministic is None
+    repair_attempted = False
+    if deterministic is not None:
         sql, sql_params = deterministic
         print(f"[EvoQuery SQL debug] deterministic route={route}; sql={sql!r}", flush=True)
     else:
         print("[EvoQuery SQL debug] no deterministic route matched; calling Qwen SQL generator", flush=True)
         sql = generate_sql_with_llm(question, plan, schema_context, tokenizer, llm_model)
         sql_params = []
-        # Small local models sometimes wrap SQL in Markdown or bold function names.
         sql = re.sub(r"\*\*(SUM|AVG|COUNT|MIN|MAX)\*\*", r"\1", sql, flags=re.IGNORECASE)
+
     validation = validate_sql(sql, schema_catalog)
+    if not validation["valid"] and used_llm and llm_model is not None:
+        repair_attempted = True
+        print("[EvoQuery SQL debug] validation failed; attempting one bounded SQL repair", flush=True)
+        try:
+            repaired_sql = repair_sql_with_llm(
+                question, plan, schema_context, sql,
+                "; ".join(validation["errors"]), tokenizer, llm_model,
+            )
+            validation = validate_sql(repaired_sql, schema_catalog)
+            sql = repaired_sql
+        except Exception as exc:
+            return {
+                "status": "validation_failed", "sql": sql,
+                "errors": validation["errors"] + [
+                    f"One SQL repair attempt failed: {type(exc).__name__}: {exc}"
+                ], "metric": metric_name,
+            }
+
     if not validation["valid"]:
-        return {"status": "validation_failed", "sql": sql, "errors": validation["errors"], "metric": metric_name}
-    result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
+        return {"status": "validation_failed", "sql": sql,
+                "errors": validation["errors"], "metric": metric_name}
+
+    try:
+        result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
+    except Exception as exc:
+        if not used_llm or llm_model is None or repair_attempted:
+            return {
+                "status": "execution_failed", "sql": validation["validated_sql"],
+                "errors": [f"DuckDB execution failed: {type(exc).__name__}: {exc}"],
+                "metric": metric_name,
+            }
+        repair_attempted = True
+        print("[EvoQuery SQL debug] execution failed; attempting one bounded SQL repair", flush=True)
+        try:
+            repaired_sql = repair_sql_with_llm(
+                question, plan, schema_context, validation["validated_sql"],
+                f"DuckDB execution error: {type(exc).__name__}: {exc}",
+                tokenizer, llm_model,
+            )
+            repaired_validation = validate_sql(repaired_sql, schema_catalog)
+            if not repaired_validation["valid"]:
+                return {
+                    "status": "validation_failed", "sql": repaired_sql,
+                    "errors": repaired_validation["errors"], "metric": metric_name,
+                }
+            validation = repaired_validation
+            result = conn.execute(validation["validated_sql"], sql_params).fetchdf()
+        except Exception as repair_exc:
+            return {
+                "status": "execution_failed", "sql": repaired_sql if "repaired_sql" in locals() else sql,
+                "errors": [
+                    f"Initial DuckDB execution failed: {type(exc).__name__}: {exc}",
+                    f"One SQL repair attempt failed: {type(repair_exc).__name__}: {repair_exc}",
+                ], "metric": metric_name,
+            }
+
     return {"status": "success", "sql": validation["validated_sql"], "metric": metric_name,
             "result": result, "plan": plan, "warnings": validation["warnings"]}
-
 
 def is_comparison_question(question: str) -> bool:
     q = question.lower()
