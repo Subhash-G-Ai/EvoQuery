@@ -16,5 +16,7 @@ jobs:
           python-version: "3.11"
       - name: Install SQL test dependencies
         run: python -m pip install --upgrade pip numpy pandas duckdb sqlglot
-      - name: Run deterministic SQL tests
+      - name: Compile application and backend
+        run: python -m py_compile app.py evoquery.py
+      - name: Run regression tests
         run: python -m unittest discover -s tests -v
