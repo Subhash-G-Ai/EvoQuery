@@ -107,11 +107,20 @@ class DeterministicCoreSQLTests(unittest.TestCase):
 
     def test_cancellation_rate_is_deterministically_routed(self):
         catalog = evoquery.load_metric_catalog()
-        decision = evoquery.understand_query(
-            "What is the cancellation rate?", catalog, None, None, None, None, None
-        )
-        self.assertEqual(decision["selected_metric"], "order_cancellation_rate")
-        frame, _ = self.run_plan("What is the cancellation rate?", "order_cancellation_rate")
+        questions = [
+            "What is the cancellation rate?",
+            "what is the percentage of cancelled orders",
+            "What percentage of orders were canceled?",
+            "Show the share of orders that were cancelled",
+            "Give me the cancellation percentage",
+        ]
+        for question in questions:
+            with self.subTest(question=question):
+                decision = evoquery.understand_query(
+                    question, catalog, None, None, None, None, None
+                )
+                self.assertEqual(decision["selected_metric"], "order_cancellation_rate")
+        frame, _ = self.run_plan("What is the percentage of cancelled orders?", "order_cancellation_rate")
         self.assertAlmostEqual(frame.iloc[0, 0], 100.0 / 3.0)
 
     def test_sales_by_category_uses_real_product_category_join(self):
