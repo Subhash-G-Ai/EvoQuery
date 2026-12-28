@@ -717,25 +717,6 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
             return {"status": "clear", "selected_metric": "recorded_payments",
                     "reason": "Explicit recorded-payment total intent."}
 
-    candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
-    ranked = rerank_metrics(question, candidates)
-    # Compact retrieval trace for locating failures in the deployed pipeline.
-    try:
-        retrieval_trace = [
-            {"metric": str(row.metric_name), "similarity": round(float(row.similarity_score), 4),
-             "rerank": round(float(row.rerank_score), 4)}
-            for row in ranked.itertuples()
-        ]
-        print("[EvoQuery intent] retrieval candidates=" + json.dumps(retrieval_trace), flush=True)
-    except Exception:
-        pass
-    context = []
-    for row in ranked.itertuples():
-        definition = metric_definition(metric_catalog, row.metric_name)
-        if definition: context.append(definition | {"similarity_score": float(row.similarity_score), "rerank_score": float(row.rerank_score)})
-    if not context:
-        return {"status": "insufficient_information", "reason": "No metric candidates were retrieved."}
-
     q = question.lower()
     sales_intent = bool(re.search(r"\b(sales|revenue|turnover|earnings)\b", q))
     explicit = explicit_sales_metric(question)
@@ -766,6 +747,39 @@ def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_
                 "selected_metric": "order_count",
                 "reason": "Unambiguous order-count intent.",
             }
+
+    if index is None or embedding_model is None or not metric_mapping:
+        return {
+            "status": "insufficient_information",
+            "reason": "I need the metric retrieval model to interpret this question. Please try again after EvoQuery finishes initializing.",
+        }
+    try:
+        candidates = search_metrics(question, index, metric_mapping, embedding_model, 5)
+    except Exception as exc:
+        print(f"[EvoQuery intent] metric retrieval failed: {type(exc).__name__}: {exc}", flush=True)
+        return {
+            "status": "insufficient_information",
+            "reason": "Metric retrieval is temporarily unavailable. Please try again in a moment.",
+        }
+    ranked = rerank_metrics(question, candidates)
+    # Compact retrieval trace for locating failures in the deployed pipeline.
+    try:
+        retrieval_trace = [
+            {"metric": str(row.metric_name), "similarity": round(float(row.similarity_score), 4),
+             "rerank": round(float(row.rerank_score), 4)}
+            for row in ranked.itertuples()
+        ]
+        print("[EvoQuery intent] retrieval candidates=" + json.dumps(retrieval_trace), flush=True)
+    except Exception:
+        pass
+    context = []
+    for row in ranked.itertuples():
+        definition = metric_definition(metric_catalog, row.metric_name)
+        if definition: context.append(definition | {"similarity_score": float(row.similarity_score), "rerank_score": float(row.rerank_score)})
+    if not context:
+        return {"status": "insufficient_information", "reason": "No metric candidates were retrieved."}
+
+
 
     prompt = f"""Evaluate the user's business question using only these candidate metrics.\nQuestion: {question}\nCandidates: {json.dumps(context)}\nReturn JSON with keys status, selected_metric, reason, clarification_question, options. status must be clear, clarification_required, or insufficient_information. For clear, selected_metric must exactly match one candidate. For clarification_required, provide at least two candidate options with metric_name and label. Do not invent metrics."""
     try:
