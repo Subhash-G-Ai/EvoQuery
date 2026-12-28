@@ -572,6 +572,24 @@ def explicit_sales_metric(question: str):
 def understand_query(question: str, metric_catalog: pd.DataFrame, index, metric_mapping,
                      embedding_model, tokenizer, llm_model):
     q = question.lower()
+
+    # Olist records payment amounts and methods, but has no payment outcome/status
+    # field. Never infer failed payments from canceled orders.
+    failed_payment_intent = bool(re.search(
+        r"\\b(failed|failure|unsuccessful|declined|rejected)\\b.{0,35}\\b(payments?|transactions?)\\b"
+        r"|\\b(payments?|transactions?)\\b.{0,35}\\b(failed|failure|unsuccessful|declined|rejected)\\b",
+        q,
+    ))
+    if failed_payment_intent:
+        return {
+            "status": "unsupported",
+            "reason": (
+                "I can't calculate the percentage of failed payments from this dataset. "
+                "The Olist payment table contains payment amount and payment type, but "
+                "does not record whether a payment succeeded or failed. Canceled orders "
+                "are not a reliable substitute for failed payments."
+            ),
+        }
     seller_order_intent = (
         re.search(r"\b(sellers?|vendors?)\b", q)
         and re.search(r"\borders?\b", q)
