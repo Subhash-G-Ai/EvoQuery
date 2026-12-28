@@ -388,6 +388,9 @@ def build_sql_plan(question: str, metric_name: str, metric_catalog: pd.DataFrame
                 if table not in required: additional.append(table)
                 break
 
+    # Multiple planning rules can request the same dimension (for example, seller ranking).
+    group_by = list(dict.fromkeys(group_by))
+
     expression_columns = re.findall(r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b", expression)
     expression_tables = list(dict.fromkeys(TABLE_ALIASES.get(alias, alias) for alias, _ in expression_columns))
     selected_candidates = list(dict.fromkeys(required + additional + expression_tables))
